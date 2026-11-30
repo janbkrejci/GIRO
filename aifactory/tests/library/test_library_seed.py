@@ -76,6 +76,32 @@ def test_seed_items_load() -> None:
     assert all(i.version.startswith("sha256:") for i in items)
 
 
+def test_builder_owns_required_red_proof() -> None:
+    prompt = (SEED_DIR / "agents/builder/system.md").read_text(encoding="utf-8")
+    rule = next(
+        (
+            line
+            for line in prompt.splitlines()
+            if line.startswith("- When the task or its skill requires RED proof")
+        ),
+        "",
+    )
+    for requirement in (
+        "during build, fix or revise",
+        "overrides the routine-verification and single-targeted-test restrictions",
+        "temporarily disable the behaviour",
+        "expected assertion",
+        "restore the implementation even if the attempt fails",
+        "rerun the same test to green",
+        "Compilation errors, environment failures and unrelated test failures are not RED proof",
+        "test name, command, failing assertion and restored green result",
+        "does not replace the tester's plan or the runner's checks",
+        "restore the implementation and return `fail_kind: needs_environment`",
+        "never claim unperformed proof",
+    ):
+        assert requirement in rule
+
+
 # The agents and workflows of sssf (github.com/disler/super-simple-software-factory).
 SSSF_AGENTS = {"planner", "builder", "reviewer", "documenter", "scout"}
 SSSF_WORKFLOWS = {
