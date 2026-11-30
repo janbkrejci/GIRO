@@ -448,7 +448,10 @@ def _finish_pr(
         same = git.rev_parse(root, f"{merged}^{{tree}}") == git.rev_parse(
             root, f"{result.commit}^{{tree}}"
         )
-    if same and merged is not None:
+    # Reconciliation can bring remote files the checkout has never seen. Staging
+    # only matching files before update-ref would turn their old index entries into
+    # staged reversions. Backlog publication must use the guarded full pull below.
+    if same and merged is not None and not (repaired and command == "backlog commit"):
         try:
             from aifactory.backlog.roots import owning_root
 
@@ -469,8 +472,8 @@ def _finish_pr(
             warnings.append(f"{base} not advanced: {exc}")
         advanced = git.rev_parse(root, f"refs/heads/{base}") == merged
     elif command == "backlog commit" and merged is not None:
-        # The hosting can merge on a newer target. Pull the complete tree rather
-        # than staging only the backlog plan and moving past unrelated changes.
+        # Either reconciliation or the hosting can merge on a newer target. Pull
+        # the complete tree and protect independent worktree/index changes.
         try:
             pulled = pull_base(root, settings=settings, store=store, preserve_index=True)
             warnings.extend(pulled.warnings)
