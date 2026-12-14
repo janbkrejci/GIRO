@@ -14,6 +14,16 @@ from aifactory.errors import TaskRunError
 from aifactory.runstore.changes import install as install_changes
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS base_mutations (
+  scope TEXT PRIMARY KEY,
+  detail TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS retired_resources (
+  scope TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  complete INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (scope, resource)
+);
 CREATE TABLE IF NOT EXISTS task_operations (
   operation_id TEXT PRIMARY KEY,
   task_id TEXT NOT NULL,

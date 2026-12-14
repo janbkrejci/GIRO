@@ -324,7 +324,9 @@ export function failureCard(run: FailedRun, phases: readonly FailurePhase[] = []
   let facts: FailureFact[] = []
   switch (kind) {
     case 'initialization_failed':
-      text = t(d.code === 'trace_db_locked' ? 'dashboard.initializationLocked' : 'dashboard.initializationFailed')
+      text = d.code === 'base_mutation_pending' ? t('dashboard.error.base_mutation_pending')
+        : d.code === 'base_recovery_required' ? t('dashboard.error.base_recovery_required')
+          : t(d.code === 'trace_db_locked' ? 'dashboard.initializationLocked' : 'dashboard.initializationFailed')
       break
     case 'accept_not_met':
       ;[text, facts] = acceptCard(run, d)

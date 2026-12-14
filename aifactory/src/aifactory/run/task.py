@@ -404,7 +404,7 @@ def run_task(
                 else None
             ),
         )
-        _claim(main, store, row, chain_start)
+        _claim(main, store, row, chain_start, create_resources=new_branch)
         result = _execute(
             main,
             rc,
@@ -750,13 +750,18 @@ def _verification_prompt(workflow: Workflow) -> str:
 
 
 def _claim(
-    main: Path, store: TaskRunStore, row: TaskRunRow, chain_start: _ChainStart | None
+    main: Path,
+    store: TaskRunStore,
+    row: TaskRunRow,
+    chain_start: _ChainStart | None,
+    *,
+    create_resources: bool = False,
 ) -> None:
     """Claim the run's row (under the auto-continue acceptance) and its quota position."""
     from aifactory.run.policy import acceptance
 
     with acceptance(main, row.started_by == STARTED_AUTO_CONTINUE):
-        store.claim(row)
+        store.claim(row, create_resources=create_resources)
     if chain_start is not None:
         chain_start.commit(store)
 
@@ -882,7 +887,7 @@ def _execute(
     # A restack still needs its parent until approve finishes processing dependents.
     parent = row.stacked_on or stacked_on(store, row.branch)
     upstream = frozenset({parent}) if parent is not None else frozenset()
-    warnings = _auto_clean(main, rc, store, provider, protected=upstream | {row.branch})
+    warnings: list[str] = []  # Historical cleanup is deferred until after execution.
     result: TaskRunResult | None = None
     try:
         result = _execute_job(main, rc, store, row, job, code, provider)
@@ -977,10 +982,11 @@ def _prepare_worktree(
         )
         cfg = prepare_cfg(main, rc, session_dir / "prompt_templates")
         ignored = main_ignored(main, settings.worktrees_dir, cfg)
-        with store.serialized():
+        with store.run_resources(row, operation="worktree_create"):
             worktree_started = True
-            gitops.ensure_excluded(main, _exclude_lines(ignored))
-            gitops.ensure_untracked_cache(main)
+            with store.resources("git-config", operation="worktree_config"):
+                gitops.ensure_excluded(main, _exclude_lines(ignored))
+                gitops.ensure_untracked_cache(main)
             worktree.parent.mkdir(parents=True, exist_ok=True)
             if job.retry is not None and worktree.is_dir():
                 pass  # a retry continues in the run's own worktree
@@ -1342,7 +1348,13 @@ def _record_follow_ups(
                 decisions = {item: by_id[f"f{n}"] for n, item in enumerate(reported, 1)}
             except Exception as exc:
                 triage_warnings.append(f"follow-up triage unavailable; using new: {exc}")
-        with store.serialized():
+        # Publication precedes resource locks everywhere; record re-enters publication.
+        from aifactory.backlog.followup_ids import publication_lock
+
+        target_keys = [
+            "task:" + choice.task_id for choice in (decisions or {}).values() if choice.task_id
+        ]
+        with publication_lock(main), store.resources(*target_keys, operation="followups"):
             follow = followups.record(
                 main,
                 row.task_id,

@@ -26,6 +26,8 @@ export function runError(error: unknown): string {
   if (forgejo) return forgejo
   const keys: Record<string, MessageKey> = {
     [DB_BUSY_CODE]: 'runs.apiBusy',
+    base_mutation_pending: 'dashboard.error.base_mutation_pending',
+    base_recovery_required: 'dashboard.error.base_recovery_required',
     request_timeout: 'runs.apiTimeout',
     unknown_run: 'runs.apiUnknownRun',
     unknown_phase: 'runs.apiUnknownPhase',

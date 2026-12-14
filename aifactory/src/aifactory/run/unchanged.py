@@ -78,7 +78,9 @@ def _complete(
     from aifactory.review.prbody import branch_cost
 
     cost, _ = branch_cost(store.db_path, [row.run_id])
-    with store.serialized():
+    from aifactory.backlog.followup_ids import publication_lock
+
+    with publication_lock(main), store.resources("task:" + row.task_id, operation="complete_task"):
         complete_task(main, row.task_id, unchanged_entry(row, cost, evidence, reason))
         return commit_backlog(main, f"{row.task_id}: hotovo bez změn (běh {row.run_id})")
 

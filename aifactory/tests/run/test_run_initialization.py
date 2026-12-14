@@ -13,7 +13,6 @@ from run_repo import SPEC, T01, Script, fake_env, git, make_run_repo, ok, write
 from aifactory import failure
 from aifactory.config.runtime import prepare_cfg
 from aifactory.errors import TaskRunError
-from aifactory.locks import path_lock
 from aifactory.run import run_task
 from aifactory.run import task as task_mod
 from aifactory.run.retry import retry_run
@@ -38,7 +37,7 @@ def test_lock_after_claim_finishes_run_and_retry_creates_branch(
         original_claim(*args, **kwargs)
 
         def hold() -> None:
-            with path_lock(repo / ".factory/trace.db.lock").hold(5):
+            with args[1].run_resources(args[2], operation="test_worktree_block"):
                 acquired.set()
                 release.wait(20)
 

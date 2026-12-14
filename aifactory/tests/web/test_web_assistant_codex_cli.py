@@ -1,14 +1,12 @@
 """Offline audit of the installed CLI against a fake Responses server and real MCP gate.
 
-No credentials or live models/services. Skip when the audited CLI is not installed;
-the guide itself refuses those versions. Unit tests cover that refusal separately.
+No credentials or live models/services. Skip only when the CLI is not installed.
 """
 
 from __future__ import annotations
 
 import json
 import shutil
-import subprocess
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +19,7 @@ from aifactory.engine.data_types import AgentRequest, AgentResult
 from aifactory.engine.utils import agent_environment
 from aifactory.harness import codex
 from aifactory.web import assistant_codex as guide
+from aifactory.web import assistant_codex_probe as probe
 
 
 @pytest.fixture
@@ -28,15 +27,6 @@ def audited_cli() -> str:
     executable = shutil.which(codex.CODEX_PATH)
     if executable is None:
         pytest.skip("Codex CLI is not installed (offline CLI audit only)")
-    version = subprocess.run(
-        codex.launch_command([executable, "--version"]),
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
-    ).stdout.strip()
-    if version != guide.SUPPORTED_VERSION:
-        pytest.skip(f"guide refuses {version}; this audit is for {guide.SUPPORTED_VERSION}")
     return executable
 
 
@@ -146,6 +136,9 @@ def test_native_tools_are_absent_and_hallucinated_shell_is_blocked_on_new_and_re
     work.mkdir()
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
+    environment = probe.probe_environment(tmp_path / "environment")
+    environment["CODEX_HOME"] = str(codex_home)
+    monkeypatch.setattr(codex, "operator_env", lambda: dict(environment))
     # Ambient operator configuration/instructions must never enter the guide.
     (codex_home / "config.toml").write_text('developer_instructions = "AMBIENT_CONFIG_SENTINEL"\n')
     (codex_home / "AGENTS.md").write_text("AMBIENT_INSTRUCTIONS_SENTINEL")
@@ -214,15 +207,7 @@ def test_native_tools_are_absent_and_hallucinated_shell_is_blocked_on_new_and_re
         assert sentinel not in wire
     assert len(model_server.requests) == 5
     for payload in model_server.requests:
-        tools = payload["tools"]
-        assert {tool.get("name") for tool in tools} == {
-            "list_mcp_resources",
-            "list_mcp_resource_templates",
-            "read_mcp_resource",
-            "mcp__giro_guide",
-        }
-        namespace = next(tool for tool in tools if tool.get("name") == "mcp__giro_guide")
-        assert [tool["name"] for tool in namespace["tools"]] == ["guide"]
+        probe.validate_tools(payload["tools"])
     final_input = model_server.requests[3]["input"]
     outputs = {
         item["call_id"]: str(item["output"])

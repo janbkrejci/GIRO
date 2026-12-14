@@ -14,6 +14,8 @@ export function reviewError(error: unknown): string {
     case 'missing_note': return t('review.apiMissingNote')
     case 'pr_not_open': return t('review.apiNotOpen')
     case 'trace_db_locked':
+    case 'base_mutation_pending':
+    case 'base_recovery_required':
     case 'request_timeout':
     case 'task_busy':
     case 'already_running':

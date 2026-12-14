@@ -159,12 +159,12 @@ def test_rechecks_fresh_target_under_lock(
     change: str,
 ) -> None:
     depth = 0
-    serialized = TaskRunStore.serialized
+    resources = TaskRunStore.resources
 
     @contextmanager
-    def locked(self: TaskRunStore) -> Iterator[None]:
+    def locked(self: TaskRunStore, *keys: str, **kwargs: Any) -> Iterator[None]:
         nonlocal depth
-        with serialized(self):
+        with resources(self, *keys, **kwargs):
             depth += 1
             try:
                 yield
@@ -191,7 +191,7 @@ def test_rechecks_fresh_target_under_lock(
             commit_all(root, "Concurrent backlog change")
         return [choice("extend")]
 
-    monkeypatch.setattr(TaskRunStore, "serialized", locked)
+    monkeypatch.setattr(TaskRunStore, "resources", locked)
     monkeypatch.setattr(TaskRunStore, "running", running)
     monkeypatch.setattr(triage, "ask_triager", ask)
     with closing(TaskRunStore(repo / ".factory/trace.db")) as store:

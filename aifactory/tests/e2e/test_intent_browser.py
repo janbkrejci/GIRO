@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from playwright.sync_api import expect, sync_playwright
-from test_f3_browser import _launch
+from test_f3_browser import SERVER_TIMEOUT_MS, _launch
 
 from advice_fixture import git, make_repo
 from advice_server import dashboard
@@ -31,7 +31,7 @@ def test_intent_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, languag
     reason = "Export patří k datům projektu P01."
 
     def first(request: Any) -> dict[str, Any]:
-        assert release.wait(20), "the test did not see the progress"
+        assert release.wait(2 * SERVER_TIMEOUT_MS / 1000), "the test did not see the progress"
         assert '"kind": "auto"' in request.prompt
         return placed(export_step(), reason, existing_project="P01")
 
@@ -52,10 +52,12 @@ def test_intent_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, languag
         browser = _launch(p)
         page = browser.new_page()
         page.add_init_script(f"localStorage.setItem('giro.dashboard.locale', '{language}')")
-        page.set_default_timeout(15000)
+        page.set_default_timeout(SERVER_TIMEOUT_MS)
+        expect.set_options(timeout=SERVER_TIMEOUT_MS)
         try:
             page.goto(f"{url}/#/r/{identifier}/backlog")
             page.locator('[data-test="new-intent"]').click()
+            expect(page.locator('.head-actions [data-test^="new-"]')).to_have_count(0)
             dialog = page.locator('[data-test="intent-dialog"]')
             expect(dialog.locator('[data-test="intent-target"]')).to_have_count(0)
             dialog.locator('[data-test="intent-text"]').fill("Export dat do CSV")
@@ -99,7 +101,7 @@ def test_intent_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, languag
             expect(apply).to_contain_text("Použít (2)" if language == "cs" else "Apply (2)")
             page.screenshot(path=str(tmp_path / "intent.png"), full_page=True)
             apply.click()
-            page.wait_for_url("**/backlog/graph/P01-S02")
+            page.wait_for_url("**/backlog/graph/P01-S02", timeout=SERVER_TIMEOUT_MS)
             expect(page.locator('[data-test="graph-title"]')).to_contain_text("Export")
 
             # a second intent the agent places in a new project
@@ -118,9 +120,10 @@ def test_intent_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, languag
                 "Reporty jsou samostatný projekt."
             )
             dialog.locator('[data-test="intent-apply"]').click()
-            page.wait_for_url("**/backlog/graph/P02-S01")
+            page.wait_for_url("**/backlog/graph/P02-S01", timeout=SERVER_TIMEOUT_MS)
             expect(page.locator('[data-test="graph-title"]')).to_contain_text("Reporty CSV")
         finally:
+            release.set()
             browser.close()
 
     assert git(repo, "rev-parse", "HEAD").strip() != head

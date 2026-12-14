@@ -11,6 +11,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { History, Plus, Sparkles, Trash2, X } from 'lucide-vue-next'
 import {
   assistant,
+  answerErrorText,
   assistantUnavailableReason,
   contextLabel,
   deleteThread,
@@ -287,7 +288,7 @@ watch(
           </p>
           <div v-else class="msg answer" data-test="assistant-answer">
             <div v-if="message.text" class="md" v-html="html(message.text, repoOf(index))" />
-            <p v-if="message.error" class="error" data-test="assistant-answer-error">{{ message.error }}</p>
+            <p v-if="message.error || message.error_code" class="error" data-test="assistant-answer-error">{{ answerErrorText(message) }}</p>
             <ActionCard v-for="action in message.actions ?? []" :key="action.id" :action="action" :thread-id="thread!.id" />
           </div>
         </template>

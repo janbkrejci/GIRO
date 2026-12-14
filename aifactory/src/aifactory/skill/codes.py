@@ -125,6 +125,17 @@ _CODES: tuple[tuple[str, str, str], ...] = (
     ),
     ("worktree_failed", "2", "the git worktree could not be created or used"),
     ("trace_db_locked", "2", "the trace database is locked by another process"),
+    (
+        "base_mutation_pending",
+        "2",
+        "a base update is in progress; wait for it to finish, then retry",
+    ),
+    (
+        "base_recovery_required",
+        "2",
+        "an interrupted base update needs recovery; retry the base operation and repair "
+        "the ref, index, checkout or base-move journal if requested before starting runs",
+    ),
     ("auto_merge_disabled", "2", "repository-local auto merge is off; PR remains open"),
     ("auto_continue_disabled", "2", "repository-local auto continue blocks an automatic start"),
     ("unknown_branch", "2", "the branch does not exist"),

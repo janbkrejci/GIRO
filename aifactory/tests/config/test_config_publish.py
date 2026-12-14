@@ -26,6 +26,46 @@ NEW_WORKFLOW = ".factory/workflows/x.yaml"
 OLD_PROMPT = ".factory/workflows/plan-build.yaml"
 
 
+def test_coordination_storage_ignores_unrelated_invalid_options(tmp_path: Path) -> None:
+    from aifactory.config.settings import load_trace_settings
+
+    write(tmp_path, ".factory/local.yaml", "trace_db: custom/trace.db\nmax_parallel_runs: 1\n")
+    assert load_trace_settings(tmp_path).trace_db_path(tmp_path) == tmp_path / "custom/trace.db"
+
+
+@pytest.mark.parametrize("name", [".factory/trace.db", "custom/trace[1].db", "../outside.db"])
+def test_first_publication_excludes_only_its_runtime_files(tmp_path: Path, name: str) -> None:
+    from aifactory.providers import git as provider_git
+    from aifactory.providers.publish import _base_mutation
+
+    repo = make_repo(tmp_path / "repo")
+    write(repo, ".factory/local.yaml", f"trace_db: {name}\n")
+    head = git(repo, "rev-parse", "HEAD").strip()
+    ignore_before = (repo / ".gitignore").read_bytes()
+    with _base_mutation(repo, None, "main", head):
+        pass
+    assert git(repo, "status", "--porcelain").strip() == ""
+    assert (repo / ".gitignore").read_bytes() == ignore_before
+    assert (repo / name).is_file()
+    if not name.startswith("../"):
+        for suffix in ("", "-wal", "-shm", "-journal", ".resources/probe"):
+            assert provider_git.git_ok(repo, "check-ignore", name + suffix)
+        # A nearby source file must not disappear behind a wildcard DB exclusion.
+        for neighbor in (name + ".notes", name.replace("[1]", "1") + ".notes"):
+            write(repo, neighbor, "keep visible\n")
+            assert not provider_git.git_ok(repo, "check-ignore", neighbor)
+
+
+@pytest.mark.parametrize("text", ["trace_db: ''\n", "trace_db: [wrong]\n", "[invalid yaml"])
+def test_coordination_storage_never_guesses_an_invalid_database(tmp_path: Path, text: str) -> None:
+    from aifactory.config import ConfigError
+    from aifactory.config.settings import load_trace_settings
+
+    write(tmp_path, ".factory/local.yaml", text)
+    with pytest.raises(ConfigError):
+        load_trace_settings(tmp_path)
+
+
 @pytest.fixture(autouse=True)
 def _identity(monkeypatch: pytest.MonkeyPatch) -> None:
     """`commit-tree` in the product code needs an identity and no signing."""
@@ -428,13 +468,13 @@ def test_pull_with_live_run_records_move_accepted_by_guard(
     _claim(repo, os.getpid())
     start = basemoves.offset(repo)
     locked = False
-    serialized = TaskRunStore.serialized
+    mutation = TaskRunStore.base_mutation
     advance = pgit.advance_branch
 
     @contextmanager
-    def observed_lock(self: TaskRunStore) -> Iterator[None]:
+    def observed_lock(self: TaskRunStore, root: Path, base: str, new: str) -> Iterator[None]:
         nonlocal locked
-        with serialized(self):
+        with mutation(self, root, base, new):
             locked = True
             try:
                 yield
@@ -445,7 +485,7 @@ def test_pull_with_live_run_records_move_accepted_by_guard(
         assert locked, "base movement must exclude a new run claim"
         advance(*args, **kwargs)
 
-    monkeypatch.setattr(TaskRunStore, "serialized", observed_lock)
+    monkeypatch.setattr(TaskRunStore, "base_mutation", observed_lock)
     monkeypatch.setattr(pgit, "advance_branch", observed_advance)
     plan = plan_pull_config(repo)
     assert plan["blockers"] == []

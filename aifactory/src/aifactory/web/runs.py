@@ -1067,13 +1067,15 @@ def delete_run(repo: Path, run_id: str) -> JsonDict:
     """Erase an archived run and its trace (``run_not_archived`` otherwise)."""
     store = _store(repo)
     try:
-        with store.serialized():
-            row = store.get(run_id)
+        row = store.get(run_id)
+        if row is None:
+            raise TaskRunError("unknown_run", f"no run {run_id}")
+        with store.run_resources(row, operation="archive_delete"):
             active = {Path(r.worktree).resolve() for r in store.all_runs() if r.state == "running"}
             if not store.delete_run(run_id):
                 raise TaskRunError("unknown_run", f"no run {run_id}")
             if row is not None:
-                _delete_run_dirs(repo, row, active)
+                _delete_run_dirs(repo, row, active, store)
     finally:
         store.close()
     return {"deleted": [run_id]}
@@ -1096,18 +1098,26 @@ def delete_archived(repo: Path) -> JsonDict:
     if store is None:
         return {"deleted": []}
     try:
-        with store.serialized():
-            rows = {row.run_id: row for row in store.all_runs()}
-            active = {Path(r.worktree).resolve() for r in rows.values() if r.state == "running"}
-            deleted = store.delete_archived()
-            for run_id in deleted:
-                _delete_run_dirs(repo, rows[run_id], active)
-            return {"deleted": deleted}
+        deleted = []
+        for row in store.all_runs():
+            if not row.archived:
+                continue
+            with store.run_resources(row, operation="archive_delete"):
+                current = store.get(row.run_id)
+                if current is None or not current.archived or current.state == "running":
+                    continue
+                active = {
+                    Path(r.worktree).resolve() for r in store.all_runs() if r.state == "running"
+                }
+                if store.delete_run(row.run_id):
+                    deleted.append(row.run_id)
+                    _delete_run_dirs(repo, row, active, store)
+        return {"deleted": deleted}
     finally:
         store.close()
 
 
-def _delete_run_dirs(repo: Path, row: TaskRunRow, active: set[Path]) -> None:
+def _delete_run_dirs(repo: Path, row: TaskRunRow, active: set[Path], store: TaskRunStore) -> None:
     from aifactory.workflow.adaptive import remove_tree
 
     try:
@@ -1115,4 +1125,7 @@ def _delete_run_dirs(repo: Path, row: TaskRunRow, active: set[Path]) -> None:
     except (OSError, TaskRunError):
         pass
     if Path(row.worktree).resolve() not in active and not Path(row.worktree).exists():
+        key = store.worktree_key(row.worktree)
+        store.retire_resource(key)
         remove_agent_dirs(row.worktree)
+        store.complete_retirement(key)

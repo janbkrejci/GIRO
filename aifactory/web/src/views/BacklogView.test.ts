@@ -571,6 +571,23 @@ describe('BacklogView', () => {
     wrapper.unmount()
   })
 
+  it.each(['intent', 'new-container', 'new-step', 'new-container/M01', 'new', 'new/M01-S01'])(
+    'hides creation shortcuts on %s and restores them on return to the backlog', async (route) => {
+      go(`#/r/haifa/backlog/${route}`)
+      vi.stubGlobal('fetch', vi.fn(async () => ok(backlogData())))
+      const wrapper = mount(BacklogView)
+      await flushPromises()
+      const actions = () => wrapper.findAll('.head-actions > [data-test]').map((el) => el.attributes('data-test'))
+      expect(actions()).toEqual(['refresh'])
+      setLocale('en')
+      await flushPromises()
+      expect(actions()).toEqual(['refresh'])
+      go('#/r/haifa/backlog')
+      await flushPromises()
+      expect(actions()).toEqual(['new-intent', 'new-project', 'new-step', 'new-task', 'refresh'])
+    },
+  )
+
   it('shows the graph of a step without its own auto-continue switches, Nový task in the step', async () => {
     go('#/r/haifa/backlog/graph/M01-S01')
     const fetchMock = vi.fn(async (url: string) => {

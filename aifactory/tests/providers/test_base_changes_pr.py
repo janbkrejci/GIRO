@@ -121,6 +121,50 @@ def test_backlog_pr_merged_at_once(tmp_path: Path, running: bool) -> None:
         assert git(repo, "rev-parse", "main") == result.commit
 
 
+@pytest.mark.parametrize("backlog_only", [True, False])
+def test_direct_followups_during_run_only_advance_backlog(
+    tmp_path: Path, backlog_only: bool
+) -> None:
+    from aifactory.providers import publish
+    from aifactory.runstore.rows import TaskRunRow
+    from aifactory.runstore.store import TaskRunStore
+
+    repo = _repo(tmp_path, "auto")
+    settings = ProjectSettings()
+    old = git(repo, "rev-parse", "main")
+    path = f"{settings.backlog_dir}/follow-up.md" if backlog_only else "source.py"
+    files = publish.plan_contents(repo, old, {path: b"new content\n"})
+    plan = publish.PublishPlan("main", old, "direct", tuple(files), (), "test")
+    with closing(TaskRunStore(tmp_path / "trace.db")) as store:
+        store.claim(
+            TaskRunRow(
+                run_id="live",
+                task_id="T01",
+                branch="task",
+                worktree="",
+                base="main",
+                base_sha=old,
+                head_sha=None,
+                state="running",
+                started_at="2026-01-01",
+                pid=os.getpid(),
+            )
+        )
+        result = publish.publish_direct(
+            repo,
+            settings=settings,
+            plan=plan,
+            message="followups",
+            store=None,
+            materialize=True,
+            command="follow-ups",
+        )
+        assert result.advanced is backlog_only
+        assert (repo / path).exists() is backlog_only
+        assert git(repo, "rev-parse", "main") == (result.commit if backlog_only else old)
+        assert bool(result.warnings) is not backlog_only
+
+
 def test_config_commit_follows_the_setting(tmp_path: Path) -> None:
     repo = _repo(tmp_path, "auto")
     path = repo / ".factory/config.yaml"

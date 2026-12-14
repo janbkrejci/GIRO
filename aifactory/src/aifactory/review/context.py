@@ -93,7 +93,8 @@ def _catch_up_base(ctx: RunContext, *, strict: bool = False) -> list[str]:
         if theirs == ours:
             return []
         if pgit.is_ancestor(main, ours, theirs):
-            pgit.advance_branch(main, base, theirs, ours, command="task approve")
+            with ctx.store.base_mutation(main, base, theirs):
+                pgit.advance_branch(main, base, theirs, ours, command="task approve")
             return []
         if pgit.is_ancestor(main, theirs, ours):
             return []
@@ -111,11 +112,20 @@ def _catch_up_base(ctx: RunContext, *, strict: bool = False) -> list[str]:
 
 
 def _remove(ctx: RunContext, path: Path, removed: list[str], warnings: list[str]) -> None:
-    try:
-        if pgit.remove_worktree(ctx.main, path):
-            removed.append(str(path))
-    except (ProviderError, RuntimeError, OSError) as exc:
-        warnings.append(f"worktree {path} not removed: {exc}")
+    with ctx.store.resources(ctx.store.worktree_key(path), operation="review_cleanup"):
+        if any(
+            Path(r.worktree).resolve() == path.resolve() and r.state == RUNNING
+            for r in ctx.store.all_runs()
+        ):
+            return
+        try:
+            if path.exists():
+                ctx.store.retire_resource(ctx.store.worktree_key(path))
+            if pgit.remove_worktree(ctx.main, path):
+                removed.append(str(path))
+            ctx.store.complete_retirement(ctx.store.worktree_key(path))
+        except (ProviderError, RuntimeError, OSError) as exc:
+            warnings.append(f"worktree {path} not removed: {exc}")
 
 
 def _remove_run_worktrees(ctx: RunContext, branch: str) -> tuple[list[str], list[str]]:
@@ -143,19 +153,23 @@ def _worktrees_dir(ctx: RunContext) -> str:
 
 def _branch_worktree(ctx: RunContext, branch: str, prefix: str) -> tuple[Path, Path | None]:
     """``(worktree, temp)``: where `branch` is checked out, or a temporary worktree on it."""
-    main = ctx.main
-    worktree = pgit.checked_out_in(main, branch)
-    if worktree is not None and worktree.resolve() == main.resolve():
-        raise _main_checkout_error(ctx, branch)
-    if worktree is not None and worktree.is_dir():
-        return worktree, None
-    worktrees_dir = _worktrees_dir(ctx)
-    temp = main / worktrees_dir / f"{prefix}-{branch.replace('/', '-')}"
-    pgit.remove_worktree(main, temp)
-    gitops.ensure_excluded(main, ["/" + worktrees_dir + "/"])
-    temp.parent.mkdir(parents=True, exist_ok=True)
-    gitops.git(main, *pgit.PARALLEL_CHECKOUT, "worktree", "add", "--quiet", str(temp), branch)
-    return temp, temp
+    temp = ctx.main / _worktrees_dir(ctx) / f"{prefix}-{branch.replace('/', '-')}"
+    with ctx.store.resources(
+        "branch:" + branch, ctx.store.worktree_key(temp), operation="review_worktree"
+    ):
+        main = ctx.main
+        worktree = pgit.checked_out_in(main, branch)
+        if worktree is not None and worktree.resolve() == main.resolve():
+            raise _main_checkout_error(ctx, branch)
+        if worktree is not None and worktree.is_dir():
+            return worktree, None
+        worktrees_dir = _worktrees_dir(ctx)
+        temp = main / worktrees_dir / f"{prefix}-{branch.replace('/', '-')}"
+        pgit.remove_worktree(main, temp)
+        gitops.ensure_excluded(main, ["/" + worktrees_dir + "/"])
+        temp.parent.mkdir(parents=True, exist_ok=True)
+        gitops.git(main, *pgit.PARALLEL_CHECKOUT, "worktree", "add", "--quiet", str(temp), branch)
+        return temp, temp
 
 
 def _done_entry(ctx: RunContext, row: TaskPrRow) -> str:
@@ -182,12 +196,27 @@ def _free_branch(ctx: RunContext, row: TaskPrRow) -> list[str]:
     Refuses when the branch is checked out in the main checkout or a worktree
     of it has uncommitted changes.
     """
-    worktrees = [Path(r.worktree) for r in ctx.store.runs_on_branch(row.branch)]
-    other = pgit.checked_out_in(ctx.main, row.branch)
-    if other is not None and other.resolve() == ctx.main.resolve():
-        raise _main_checkout_error(ctx, row.branch)
-    if other is not None and other not in worktrees:
-        worktrees.append(other)
+    with ctx.store.resources("branch:" + row.branch, operation="review_free_branch"):
+        worktrees = [Path(r.worktree) for r in ctx.store.runs_on_branch(row.branch)]
+        other = pgit.checked_out_in(ctx.main, row.branch)
+        if other is not None and other.resolve() == ctx.main.resolve():
+            raise _main_checkout_error(ctx, row.branch)
+        if other is not None and other not in worktrees:
+            worktrees.append(other)
+        with ctx.store.resources(
+            *(ctx.store.worktree_key(path) for path in worktrees), operation="review_free_paths"
+        ):
+            paths = {path.resolve() for path in worktrees}
+            if any(
+                r.state == RUNNING
+                and (r.branch == row.branch or Path(r.worktree).resolve() in paths)
+                for r in ctx.store.all_runs()
+            ):
+                raise ReviewError("already_running", "worktree is used by a running task")
+            return _free_branch_locked(ctx, worktrees)
+
+
+def _free_branch_locked(ctx: RunContext, worktrees: list[Path]) -> list[str]:
     warnings: list[str] = []
     for path in worktrees:
         if not path.is_dir():
@@ -201,6 +230,7 @@ def _free_branch(ctx: RunContext, row: TaskPrRow) -> list[str]:
                 raise ReviewError("worktree_remove_failed", f"unsafe incomplete worktree: {path}")
             from aifactory.worktree_processes import stop_directory_processes
 
+            ctx.store.retire_resource(ctx.store.worktree_key(path))
             try:
                 stop_directory_processes(path)
             except OSError as exc:
@@ -217,7 +247,9 @@ def _free_branch(ctx: RunContext, row: TaskPrRow) -> list[str]:
                 "dirty_worktree", f"{path} has uncommitted changes, commit or drop them"
             )
     for path in worktrees:
+        ctx.store.retire_resource(ctx.store.worktree_key(path))
         pgit.remove_worktree(ctx.main, path)
+        ctx.store.complete_retirement(ctx.store.worktree_key(path))
     return warnings
 
 

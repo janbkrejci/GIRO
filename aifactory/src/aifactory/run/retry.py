@@ -397,8 +397,8 @@ def _pull_base(
             theirs = provider_git.remote_tip(main, settings.remote, settings.base)
             if not ours or not theirs or not provider_git.is_ancestor(main, ours, theirs):
                 raise
-            with store.serialized():
-                if store.live_runs_locked():
+            with store.base_mutation(main, settings.base, theirs):
+                if store.live_runs():
                     raise ProviderError(
                         "run_in_progress", "a run is in progress; wait or stop it"
                     ) from exc

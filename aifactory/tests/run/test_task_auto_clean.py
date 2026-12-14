@@ -78,16 +78,19 @@ def test_next_run_cleans_terminal_task(repo: Path, script: Script, status: str) 
     (orphan / "leftover").write_text("partial checkout", encoding="utf-8")
 
     def before_workflow(wt: Path) -> None:
-        assert not Path(first.run.worktree).exists()
-        assert not orphan.exists()
-        if status == "cancelled":
-            assert pgit.rev_parse(repo, f"refs/heads/{first.run.branch}") is None
+        # Historical cleanup must not run before this independent task starts.
+        assert Path(first.run.worktree).exists()
+        assert orphan.exists()
         write(wt, "src/app/second.py", "second\n")
 
     script.on("planner", before_workflow)
     script.add("planner", ok(artifacts=["src/app/second.py"], commit_message="Add second"))
     second = run_task(repo, T02, force=True)
     assert second.ok, (second.run.error, second.pr_error)
+    assert not Path(first.run.worktree).exists()
+    assert not orphan.exists()
+    if status == "cancelled":
+        assert pgit.rev_parse(repo, f"refs/heads/{first.run.branch}") is None
 
 
 @pytest.mark.parametrize("kind", ["running", "open", "failed", "stopped"])

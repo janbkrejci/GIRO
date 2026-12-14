@@ -246,7 +246,8 @@ The guide (``assistant.py``, multi-repository app only) reads, never writes:
 precedence over repository and computer defaults and uses its own computer-local model
 and thinking. Without it, repository/computer inheritance and fallback are preserved.
 Invalid context or a non-string/empty harness returns HTTP 400 ``usage_error``.
-The guide supports claude and an isolated Codex CLI 0.167.2 transport. Explicit unknown,
+The guide supports claude and an isolated Codex CLI transport verified by a cached
+offline compatibility probe. Explicit unknown,
 disabled or unsupported choices (including pi) return HTTP 409 ``harness_unavailable``
 before creating a thread, without fallback. The choice is stored for all later messages
 and session resumes; an existing conversation cannot change harness.

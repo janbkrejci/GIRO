@@ -292,3 +292,44 @@ větve návrhů knihovny `giro-library/…` a jejich záznam `giro-pull-requests
 návrhu asistenta ` ```giro-action `, placeholder `<!-- doplňuje GIRO při schválení PR -->`
 (backlog přepsán v témže commitu). Sdílené tabulky `haifa_backlog*` a `haifa_owners` se
 při prvním otevření přejmenují na `giro_*` i s řádky.
+
+## 2026-12-09: Krátké DB transakce a koordinace konkrétních prostředků
+
+`trace.db.lock` již nekoordinuje start, publikaci ani úklid. Claim/reclaim používá
+krátkou transakci `BEGIN IMMEDIATE`; Git, síť a mazání adresářů nejsou uvnitř ní.
+Start nečeká na úklid starých PR. Publikace má samostatný zámek v Git common dir,
+stejný před vznikem trace DB i po něm. Zámky větví, cest a tasků chrání souběh
+claim/reclaim, vytváření worktree, review a úklidu mezi procesy včetně Windows.
+Po získání zámku se ochrany znovu čtou; běžící stacked child chrání svůj upstream
+i před vytvořením PR. Samotné SQLite transakce tyto vazby na soubory nenahrazují.
+
+Pořadí je merge (pokud použit), publication, seřazené prostředky (branch, path,
+task), base-writer, krátká SQLite transakce. Nikdy nezískávat prostředek z DB
+transakce. Při vnoření musí pořadí platit i pro vnější zámky. Git config má vlastní
+zámek při přípravě worktree. Logy wait/hold obsahují kategorii operace a hash
+identity, ne uživatelské cesty; jejich zápis nezávisí na dostupnosti DB.
+
+Posun base rezervuje admission trvalým záznamem zahrnujícím PID/identitu procesu,
+ref, index, journal offset a obsah dotčených cest. Evidence hashuje jen cesty
+změněné příchozím Git stromem, nikoli celý ignorovaný strom. Scope rezervace je
+machine + lokální cesta DB: jiný klon sdílené DB nesmí obnovovat cizího writera ani
+čekat na jeho lokální posun base. Aktivní rezervace čeká při admission nejvýše
+5 sekund, pak vrací `base_mutation_pending` bez parametrů. Nejasný přerušený posun
+vrací `base_recovery_required`, také bez parametrů, nikoli chybu SQLite busy.
+Obnova pod base-writer zámkem přijme nezměněný snapshot nebo dokončený posun
+potvrzený journalem a indexem. Jinak zůstane admission zavřená: operátor musí
+obnovit původní ref/index/checkout nebo opravit journal a opakovat base operaci.
+Pouhé stáří rezervace ani smazání lock souboru není důkaz bezpečné obnovy.
+
+Před destruktivním úklidem vzniká pending retirement cesty/větve a trvalé
+tombstones starých run ID. Po úspěchu je resource retirement complete; explicitní
+nový run jej může atomicky spotřebovat a znovu použít deterministickou cestu/větev.
+Starý run zůstává neretryovatelný. Pád po smazání adresáře se obnoví pod path
+zámkem až po ověření, že cesta skutečně chybí, není registrovaná v Gitu a nepoužívá
+ji běžící run; platí i pro orphan bez řádku runu. Chyba inspekce ponechá pending.
+Archive delete nemaže existující worktree; při úklidu agent dat chybějící worktree
+nejprve vyřadí i ostatní staré runy sdílející tuto cestu.
+
+Staré a nové procesy mají odlišný protokol zámků: před upgradem je nutné staré
+procesy zastavit. Lokální resource/publication zámky nejsou distribuovaný zámek
+Git repozitáře mezi různými stroji; sdílená DB dál zajišťuje atomický claim tasku.

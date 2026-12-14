@@ -196,7 +196,10 @@ def _start_with_lock_retry(
                 require_enabled(repo)
             return start()
         except TaskRunError as exc:
-            if exc.code != "trace_db_locked" or attempt == _LOCK_START_ATTEMPTS - 1:
+            if (
+                exc.code not in ("trace_db_locked", "base_mutation_pending")
+                or attempt == _LOCK_START_ATTEMPTS - 1
+            ):
                 raise
             time.sleep(0.5)
     raise AssertionError("unreachable")
@@ -555,7 +558,12 @@ def start_factory(
             row = _start_with_lock_retry(partial(start, nxt.id), repo=repo, automatic=False)
         except TaskRunError as exc:
             start_skips.append(Skip(nxt.id, "cannot_start", f"{exc.code}: {exc.message}"))
-            if exc.code in (DISABLED, "trace_db_locked"):
+            if exc.code in (
+                DISABLED,
+                "trace_db_locked",
+                "base_mutation_pending",
+                "base_recovery_required",
+            ):
                 break
             continue
         if row is None:
@@ -790,7 +798,12 @@ def continue_after_merge(
                 )
             except TaskRunError as exc:
                 start_skips.append(Skip(next_id, "cannot_start", f"{exc.code}: {exc.message}"))
-                if exc.code in (DISABLED, "trace_db_locked"):
+                if exc.code in (
+                    DISABLED,
+                    "trace_db_locked",
+                    "base_mutation_pending",
+                    "base_recovery_required",
+                ):
                     return ChainResult(
                         [],
                         STOP_DISABLED if exc.code == DISABLED else STOP_FAILED,
@@ -1094,7 +1107,7 @@ def _sequential(
             start_skips.append(Skip(nxt.id, "cannot_start", f"{exc.code}: {exc.message}"))
             if exc.code == DISABLED:
                 return ChainResult(runs, STOP_DISABLED, start_skips)
-            if exc.code == "trace_db_locked":
+            if exc.code in ("trace_db_locked", "base_mutation_pending", "base_recovery_required"):
                 return ChainResult(runs, STOP_FAILED, start_skips)
             continue
         runs.append(result)
@@ -1214,7 +1227,12 @@ def _run_parallel(
             except TaskRunError as exc:
                 start_skips.append(Skip(nxt.id, "cannot_start", f"{exc.code}: {exc.message}"))
                 save()
-                if exc.code in (DISABLED, "trace_db_locked"):
+                if exc.code in (
+                    DISABLED,
+                    "trace_db_locked",
+                    "base_mutation_pending",
+                    "base_recovery_required",
+                ):
                     halt = STOP_DISABLED if exc.code == DISABLED else STOP_FAILED
                     return
                 continue

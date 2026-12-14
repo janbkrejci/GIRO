@@ -26,6 +26,18 @@ from aifactory.web.app import create_multi_app
 
 pytestmark = [pytest.mark.browser, pytest.mark.xdist_group("e2e")]
 
+SERVER_TIMEOUT_MS = 60_000
+
+
+@pytest.fixture(autouse=True)
+def _server_expect_timeout() -> Iterator[None]:
+    # These assertions wait for real Git-backed server requests on Windows.
+    expect.set_options(timeout=SERVER_TIMEOUT_MS)
+    try:
+        yield
+    finally:
+        expect.set_options(timeout=5000)
+
 
 @contextmanager
 def dashboard(repo: Path, home: Path) -> Iterator[tuple[str, str]]:
@@ -60,7 +72,7 @@ def fake_harness(monkeypatch: pytest.MonkeyPatch, release: threading.Event) -> l
         on_event = kwargs["on_event"]
         first = "Hledám v **trace DB**…"
         on_event({"type": "assistant", "message": {"content": [{"type": "text", "text": first}]}})
-        release.wait(30)
+        release.wait(120)
         text = "Task `P01-S01-T01` selhal v testech, běh `abcd1234`."
         on_event({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
         return AgentResult(text=text, returncode=0, tokens=10, cost=0.01)
@@ -77,7 +89,7 @@ def test_assistant_conversation_browser(tmp_path: Path, monkeypatch: pytest.Monk
         browser = _launch(p)
         page = browser.new_page()
         page.add_init_script("localStorage.setItem('giro.dashboard.locale', 'cs')")
-        page.set_default_timeout(15000)
+        page.set_default_timeout(SERVER_TIMEOUT_MS)
         try:
             page.goto(f"{url}/#/r/{identifier}/runs")
             page.locator('[data-test="assistant-toggle"]').click()
@@ -171,7 +183,7 @@ def test_assistant_unavailable_on_intent_browser(
         browser = _launch(p)
         page = browser.new_page()
         page.add_init_script("localStorage.setItem('giro.dashboard.locale', 'cs')")
-        page.set_default_timeout(15000)
+        page.set_default_timeout(SERVER_TIMEOUT_MS)
         writes: list[Any] = []
         page.on(
             "request", lambda request: writes.append(request) if request.method == "POST" else None
@@ -262,7 +274,7 @@ def test_assistant_select_harness_for_pi_repo_browser(
         browser = _launch(p)
         page = browser.new_page()
         page.add_init_script("localStorage.setItem('giro.dashboard.locale', 'cs')")
-        page.set_default_timeout(15000)
+        page.set_default_timeout(SERVER_TIMEOUT_MS)
         try:
             page.goto(f"{url}/#/r/{identifier}/runs")
             page.locator('[data-test="assistant-toggle"]').click()
@@ -337,7 +349,7 @@ def test_assistant_proposed_action_browser(tmp_path: Path, monkeypatch: pytest.M
         browser = _launch(p)
         page = browser.new_page()
         page.add_init_script("localStorage.setItem('giro.dashboard.locale', 'cs')")
-        page.set_default_timeout(15000)
+        page.set_default_timeout(SERVER_TIMEOUT_MS)
         try:
             repo_id.append(identifier)
             page.goto(f"{url}/#/r/{identifier}/backlog/P01-S01-T01")
@@ -401,7 +413,7 @@ def test_assistant_follow_up_browser(tmp_path: Path, monkeypatch: pytest.MonkeyP
         browser = _launch(p)
         page = browser.new_page()
         page.add_init_script("localStorage.setItem('giro.dashboard.locale', 'cs')")
-        page.set_default_timeout(15000)
+        page.set_default_timeout(SERVER_TIMEOUT_MS)
         try:
             repo_id.append(identifier)
             page.goto(f"{url}/#/r/{identifier}/backlog/P01-S01-T01")
