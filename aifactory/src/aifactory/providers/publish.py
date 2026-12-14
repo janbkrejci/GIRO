@@ -7,7 +7,7 @@ Direct target with a remote: the remote base is fetched first. A remote that mov
 is a blocker (``base_behind``: run ``factory config pull``; ``base_diverged``: fix it by
 hand). The commit is pushed without force; a rejected push (``push_failed``) changes
 nothing in the repository but an unreachable object. Only after the push succeeded is
-the local base fast-forwarded, under the trace DB's lock file and only when no run
+the local base fast-forwarded, under a durable base reservation and only when no run
 with a live process is in progress (a run reads base when it starts). Paths whose
 working-tree content already equals the plan are staged just before the move, so the
 checkout on base comes out clean. When the move fails after a successful push, the
@@ -30,7 +30,7 @@ import difflib
 import hashlib
 import os
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -61,13 +61,50 @@ class LiveRun(Protocol):
 class RunStore(Protocol):
     """What publishing needs of the trace store (``runstore.store.TaskRunStore``)."""
 
-    def serialized(self) -> contextlib.AbstractContextManager[None]: ...
-
-    def live_runs_locked(self) -> Sequence[LiveRun]: ...
+    def base_mutation(
+        self, root: Path, base: str, new: str
+    ) -> contextlib.AbstractContextManager[None]: ...
 
     def live_runs(self) -> Sequence[LiveRun]: ...
 
+    def recover_base(self) -> None: ...
+
     def close(self) -> None: ...
+
+
+@contextlib.contextmanager
+def _base_mutation(root: Path, store: RunStore | None, base: str, new: str) -> Iterator[RunStore]:
+    # Even the first publication must coordinate with a concurrently starting first run.
+    if store is None:
+        from aifactory.config.runtime import TRACE_DB_SUFFIXES
+        from aifactory.config.settings import load_trace_settings
+        from aifactory.runstore.store import TaskRunStore
+
+        owned = TaskRunStore(load_trace_settings(root).trace_db_path(root))
+        try:
+            path = owned.db_path.resolve()
+            if path.is_relative_to(root.resolve()):
+                relative = path.relative_to(root.resolve()).as_posix()
+                pattern = "/" + "".join(
+                    "\\" + char if char in "\\*?[] " else char for char in relative
+                )
+                # First publication can precede worktree preparation, which normally
+                # excludes runtime files. Keep this clone clean without a tracked edit.
+                with owned.resources("git-config", operation="publication_config"):
+                    gitops.ensure_excluded(
+                        root,
+                        [
+                            pattern + suffix
+                            for suffix in (*TRACE_DB_SUFFIXES, ".lock", ".resources/")
+                        ],
+                    )
+            with owned.base_mutation(root, base, new):
+                yield owned
+        finally:
+            owned.close()
+    else:
+        with store.base_mutation(root, base, new):
+            yield store
 
 
 def _file_mode(path: Path, base_mode: str | None = None) -> str:
@@ -559,15 +596,19 @@ def _advance(
     command: str = "config commit",
     allow_running: bool = False,
 ) -> list[str]:
-    """Fast-forward `base` from `old` to `sha` under the trace DB lock file; return warnings.
+    """Fast-forward `base` under a durable admission reservation; return warnings.
 
-    Without a store (no trace DB) there is no lock and no run to wait for.
+    Without a store, open one so a concurrent first run also observes the reservation.
     Backlog-only publication can advance during runs, like a direct backlog commit:
     the base-move journal keeps the change separate from the agent's writes.
     """
     warnings: list[str] = []
-    with store.serialized() if store is not None else contextlib.nullcontext():
-        live = store.live_runs_locked() if store is not None else []
+    if store is not None and not allow_running:
+        live = store.live_runs()
+        if live:
+            return [f"{base} not advanced: {_run_message(live[0])}; run factory config pull later"]
+    with _base_mutation(root, store, base, sha) as active_store:
+        live = active_store.live_runs()
         if live and not allow_running:
             return [f"{base} not advanced: {_run_message(live[0])}; run factory config pull later"]
         current = git.rev_parse(root, f"refs/heads/{base}")
@@ -613,15 +654,20 @@ def publish_direct(
         git.push_ref(root, remote, sha, base)
         pushed = True
     try:
+        from aifactory.backlog.roots import owning_root
+
+        files = _pull_files(root, local_base, sha) if followups and local_base else plan.files
         warnings = _advance(
             root,
             base,
             sha,
             local_base if followups and local_base else plan.base_sha,
-            _pull_files(root, local_base, sha) if followups and local_base else plan.files,
+            files,
             store,
             materialize=materialize,
             command=command,
+            allow_running=followups
+            and all(owning_root(f.path, settings) is not None for f in files),
         )
     except Exception as exc:  # after a push nothing is rolled back, whatever failed
         warnings = [f"{base} not advanced: {exc}"]
@@ -892,7 +938,9 @@ def pull_base(
     expect: str | None = None,
     preserve_index: bool = False,
 ) -> PullResult:
-    """Fast-forward base under the run-start lock; journal the move for active runs."""
+    """Fast-forward base under a durable reservation; journal the move for active runs."""
+    if store is not None:
+        store.recover_base()
     if expect is not None:
         plan = plan_pull_base(root, settings=settings, store=store)
         if plan["digest"] != expect:
@@ -940,8 +988,8 @@ def pull_base(
             "dirty_base", f"{base} is checked out in {where} with uncommitted changes"
         )
     # Existing runs accept this foreign move through the base-move journal.
-    # Keep the run-start lock through both the fast-forward and journal write.
-    with store.serialized() if store is not None else contextlib.nullcontext():
+    # Reserve admission through both the fast-forward and journal write.
+    with _base_mutation(root, store, base, theirs):
         if where is not None:
             if preserve_index:
                 _check_automatic_pull(where, files)

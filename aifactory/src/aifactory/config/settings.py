@@ -498,3 +498,23 @@ def load_local_checked(root: Path) -> tuple[LocalSettings, list[str]]:
 def load_local(root: Path) -> LocalSettings:
     """Read ``.factory/local.yaml`` from the working tree at ``root`` (only from disk)."""
     return load_local_checked(root)[0]
+
+
+def load_trace_settings(root: Path) -> LocalSettings:
+    """Resolve coordination storage even when unrelated local options are invalid.
+
+    Installation repair and uninstall must still coordinate with running processes.
+    Invalid storage settings or YAML remain errors: guessing another DB is unsafe.
+    """
+    path = root / LOCAL_FILE
+    issues: list[ConfigIssue] = []
+    text = path.read_text(encoding="utf-8") if path.is_file() else None
+    data = parse_mapping(text, str(path), issues)
+    if data is not None:
+        try:
+            return LocalSettings.model_validate(
+                {key: value for key, value in data.items() if key in {"trace_db", "database_url"}}
+            )
+        except ValidationError as exc:
+            issues.extend(validation_issues(exc, str(path)))
+    raise ConfigError(issues)

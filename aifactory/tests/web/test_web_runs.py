@@ -637,6 +637,9 @@ def test_delete_archived_cleans_session_and_absent_worktree(
     store = existing_store(repo)
     assert store is not None
     store.conn.execute("UPDATE task_runs SET worktree=? WHERE run_id='r-fail'", (str(cwd),))
+    store.conn.execute(
+        "UPDATE task_runs SET worktree=?, state='failed' WHERE run_id='r-ok'", (str(cwd),)
+    )
     if shared_active:
         store.conn.execute("UPDATE task_runs SET worktree=? WHERE run_id='r-run'", (str(cwd),))
     store.conn.commit()
@@ -658,6 +661,20 @@ def test_delete_archived_cleans_session_and_absent_worktree(
     assert not session.exists()
     assert kept.exists()
     assert all(path.exists() == (worktree_exists or shared_active) for path in projects)
+    store = existing_store(repo)
+    assert store is not None
+    try:
+        retired = store.conn.execute(
+            "SELECT resource FROM retired_resources WHERE resource = ?", ("run:r-ok",)
+        ).fetchone()
+        assert bool(retired) == (not worktree_exists and not shared_active)
+        if retired:
+            from aifactory.errors import TaskRunError
+
+            with pytest.raises(TaskRunError, match="run_not_retryable"):
+                store.reclaim("r-ok", os.getpid(), {})
+    finally:
+        store.close()
 
 
 def test_local_off_during_fake_worker_keeps_accepted_run_and_blocks_next(

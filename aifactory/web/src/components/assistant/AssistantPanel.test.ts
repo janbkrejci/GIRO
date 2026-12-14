@@ -471,7 +471,29 @@ describe('AssistantPanel', () => {
     expect(FakeEventSource.latest().url).toBe('/api/assistant/threads/a1b2c3d4e5f6/stream?after=0')
     FakeEventSource.latest().emit('error', { seq: 4, message: { id: 'e', role: 'assistant', text: '', error: 'agent exited 1' } })
     await flushPromises()
-    expect(wrapper.get('[data-test="assistant-answer-error"]').text()).toBe('agent exited 1')
+    expect(wrapper.get('[data-test="assistant-answer-error"]').text()).toBe('Průvodce nedokázal odpovědět. Zkus to znovu.')
+    expect(wrapper.text()).not.toContain('agent exited 1')
+  })
+
+  it.each(['saved', 'streamed'])('translates a %s Codex compatibility failure without exposing backend diagnostics', async (source) => {
+    const message = { id: 'e', role: 'assistant', text: '', error_code: 'codex_compatibility_failed', error: 'INTERNAL_DIAGNOSTIC_SENTINEL' }
+    stubApi({ detail: { ...THREAD, busy: source === 'streamed', messages: source === 'saved' ? [message] : [] } })
+    const wrapper = await openPanel()
+    await openThread(THREAD.id)
+    await flushPromises()
+    if (source === 'streamed') {
+      FakeEventSource.latest().emit('error', { seq: 4, message })
+      await flushPromises()
+    }
+    expect(wrapper.get('[data-test="assistant-answer-error"]').text()).toContain('Ověření kompatibility Codexu selhalo')
+    setLocale('en')
+    await flushPromises()
+    expect(wrapper.get('[data-test="assistant-answer-error"]').text()).toContain('Codex compatibility verification failed')
+    expect(wrapper.text()).not.toContain('INTERNAL_DIAGNOSTIC_SENTINEL')
+    expect(wrapper.text()).not.toContain('codex_compatibility_failed')
+    setLocale('cs')
+    await flushPromises()
+    expect(wrapper.get('[data-test="assistant-answer-error"]').text()).toContain('Ověření kompatibility Codexu selhalo')
   })
 
   it('shows a proposed action as a card and writes only after Provést', async () => {

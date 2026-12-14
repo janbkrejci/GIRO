@@ -20,7 +20,17 @@ from learn_fixture import fake_learner, make_learn_repo, register_learn_repos
 pytestmark = [pytest.mark.browser, pytest.mark.xdist_group("e2e")]
 
 RULE = "Add a test for every new CLI command."
-ASYNC_TIMEOUT_MS = 20_000
+# Real Git snapshots and publication run around the fake learner on Windows.
+ASYNC_TIMEOUT_MS = 120_000
+
+
+@pytest.fixture(autouse=True)
+def offline_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    # These tests exercise lessons, not the operator's installed CLI tools.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "check"))
+    from factory_check_repo import FakeMachine
+
+    monkeypatch.setattr("aifactory.check.default_machine", FakeMachine)
 
 
 def test_learn_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

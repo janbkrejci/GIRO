@@ -119,6 +119,7 @@ const graphId = computed(() => (isGraph.value ? (params.value[1] ?? null) : null
 const isNewStep = computed(() => target.value === NEW_STEP)
 const isIntent = computed(() => target.value === NEW_INTENT)
 const isNewContainer = computed(() => target.value === NEW_CONTAINER || isNewStep.value)
+const isCreating = computed(() => isNew.value || isIntent.value || isNewContainer.value)
 const selectedProject = ref('')
 /** The project of a new step; null for a new project. */
 const newParent = computed(() =>
@@ -706,7 +707,7 @@ watch(
       <BackLink v-if="target" :href="here('backlog')" :label="t('backlog.backlogNoun')" />
       <div class="head-actions">
         <a
-          v-if="!isIntent && !taskId"
+          v-if="!isCreating && !taskId"
           :href="intentHref(isGraph ? graphId : null)"
           class="button"
           data-test="new-intent"
@@ -737,7 +738,7 @@ watch(
         >
           <Plus :size="16" /> {{ t('backlog.novy') }} {{ levelNoun(graphChildLevel) }}
         </a>
-        <a v-if="!isNew" :href="newTaskHref(graphStep)" class="button" data-test="new-task">
+        <a v-if="!isCreating" :href="newTaskHref(graphStep)" class="button" data-test="new-task">
           <Plus :size="16" /> {{ t('backlog.novy') }} {{ levelNoun(level.task.value) }}
         </a>
         <button type="button" class="button" data-test="refresh" :disabled="loading" @click="reload">

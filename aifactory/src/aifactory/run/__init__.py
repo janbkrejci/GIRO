@@ -24,7 +24,7 @@ ready task of the step, then of the project; a task waiting on an unmerged PR
 is skipped. With ``auto_merge`` the finished task"s PR is merged first
 (``review.automerge``) and the chain continues only after that merge. Runs of
 different tasks may go in parallel: ``claim`` refuses a second run of the same
-task, ``serialized`` holds a lock file (not the DB write lock) around
+task, resource locks protect individual worktrees around
 ``git worktree add``, and the store switches the trace DB to WAL before the
 engine"s Tracer opens it. With ``max_parallel_runs`` above 1 the chain keeps that
 many runs going at once as separate processes (``members.ProcessRunner``), and

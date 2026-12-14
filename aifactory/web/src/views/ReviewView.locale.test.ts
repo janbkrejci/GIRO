@@ -100,7 +100,7 @@ it('keeps a draft, expanded content and confirmation while switching languages',
   await answerDialog(false)
 })
 
-it.each(['conflict', 'trace_db_locked', 'pr_not_open', 'missing_note', 'unexpected_code'])(
+it.each(['conflict', 'trace_db_locked', 'base_mutation_pending', 'base_recovery_required', 'pr_not_open', 'missing_note', 'unexpected_code'])(
   'translates an API action failure (%s) already on screen and keeps the draft', async (code) => {
     go('M01-S01-T01')
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) =>

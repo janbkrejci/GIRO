@@ -536,11 +536,14 @@ def test_codex_isolation_error_is_reported_without_unrestricted_retry(
     unrestricted = fake_unlimited(monkeypatch, "codex")
 
     def refuse(*args: Any, **kwargs: Any) -> AgentResult:
-        raise ValueError("Codex version has not been verified for guide isolation")
+        from aifactory.web.assistant_codex_probe import CompatibilityError
+
+        raise CompatibilityError("Codex compatibility has not been verified")
 
     monkeypatch.setattr("aifactory.web.assistant_codex.run", refuse)
     answer = ask(client, new_thread(client), "Proč běh selhal?")["messages"][-1]
     assert "not been verified" in answer["error"]
+    assert answer["error_code"] == "codex_compatibility_failed"
     assert not unrestricted
 
 

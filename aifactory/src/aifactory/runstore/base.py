@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import os
 import sqlite3
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -36,7 +39,8 @@ def _alive(pid: int | None) -> bool:
     return oscompat.alive(pid)
 
 
-SERIAL_TIMEOUT = 60.0  # seconds to wait for the lock file of ``serialized``
+SERIAL_TIMEOUT = 60.0  # maximum resource-lock acquisition wait
+ADMISSION_TIMEOUT = 5.0
 
 
 def is_db_busy(exc: BaseException) -> bool:
@@ -55,6 +59,11 @@ class StoreBase:
     def __init__(self, db_path: Path) -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = db_path
+        # Shared DB rows coordinate task ownership globally, but local checkout
+        # maintenance must never reserve or recover another machine/clone's base.
+        self.resource_scope = hashlib.sha256(
+            (database.MACHINE + ":" + os.path.normcase(str(db_path.resolve()))).encode()
+        ).hexdigest()
         self.conn = database.connect(str(db_path), isolation_level=None, timeout=BUSY_TIMEOUT)
         self.conn.execute(f"PRAGMA busy_timeout={int(BUSY_TIMEOUT * 1000)};")
         _ensure_wal(self.conn, db_path)
@@ -84,20 +93,160 @@ class StoreBase:
 
     @contextlib.contextmanager
     def serialized(self) -> Iterator[None]:
-        """Hold the lock file next to the trace DB: one process at a time in the block.
-
-        No DB transaction stays open in the block, so slow work (git) inside it
-        does not keep other runs or the dashboard from writing the trace DB.
-        """
-        lock = path_lock(self.db_path.with_name(self.db_path.name + ".lock"))
-        with lock.hold(SERIAL_TIMEOUT):
+        """Legacy explicit mutex. Run admission and production operations do not use it."""
+        with self.resources("legacy"):
             yield
+
+    @contextlib.contextmanager
+    def resources(
+        self, *keys: str, timeout: float | None = None, operation: str = "resource"
+    ) -> Iterator[None]:
+        """Acquire sorted resource locks before DB transactions, never the reverse.
+
+        Keys are hashed: diagnostics and lock filenames contain no task names or paths.
+        OS locks are released on process death; the protected state is always re-read.
+        """
+        directory = self.db_path.with_name(self.db_path.name + ".resources")
+        directory.mkdir(parents=True, exist_ok=True)
+        with contextlib.ExitStack() as stack:
+            for key in sorted(set(keys)):
+                digest = hashlib.sha256(key.encode()).hexdigest()
+                stack.enter_context(
+                    path_lock(directory / digest).hold(
+                        SERIAL_TIMEOUT if timeout is None else timeout, operation=operation
+                    )
+                )
+            yield
+
+    @staticmethod
+    def worktree_key(path: str | Path) -> str:
+        return "path:" + os.path.normcase(str(Path(path).resolve()))
+
+    def path_resources(self, path: str | Path) -> list[str]:
+        resolved = Path(path).resolve()
+        return [self.worktree_key(p) for p in (resolved, *resolved.parents)]
+
+    def reserve_orphan(self, path: Path) -> bool:
+        """Reserve a directory against new claims, including nested worktrees."""
+        resolved = path.resolve()
+        with self._txn():
+            for (worktree,) in self.conn.execute("SELECT worktree FROM task_runs").fetchall():
+                known = Path(worktree).resolve()
+                if known == resolved or resolved in known.parents:
+                    return False
+            self.conn.execute(
+                "INSERT OR REPLACE INTO retired_resources VALUES (?, ?, 0)",
+                (self.resource_scope, self.worktree_key(path)),
+            )
+        return True
+
+    def _check_admission(self) -> None:
+        """Caller holds BEGIN IMMEDIATE; base writers reserve in the same transaction domain."""
+        row = self.conn.execute(
+            "SELECT detail FROM base_mutations WHERE scope = ?", (self.resource_scope,)
+        ).fetchone()
+        if row:
+            detail = json.loads(row[0])
+            if (
+                detail.get("repair")
+                or not _alive(detail.get("pid"))
+                or (
+                    detail.get("pid")
+                    and oscompat.process_matches(detail["pid"], detail.get("created")) is False
+                )
+            ):
+                raise TaskRunError(
+                    "base_recovery_required",
+                    "retry the interrupted base operation before starting runs",
+                )
+            raise TaskRunError(
+                "base_mutation_pending",
+                "base mutation pending; retry the base operation to recover",
+            )
+
+    @contextlib.contextmanager
+    def admission_transaction(self) -> Iterator[None]:
+        deadline = time.monotonic() + ADMISSION_TIMEOUT
+        while True:
+            entered = False
+            try:
+                with self._txn():
+                    self._check_admission()
+                    entered = True
+                    yield
+                return
+            except TaskRunError as exc:
+                if entered or exc.code != "base_mutation_pending" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)  # no SQLite transaction while waiting
+
+    def retire_resource(self, resource: str) -> None:
+        """Persist before destructive cleanup. An interrupted deletion is never retryable."""
+        with self._txn():
+            self.conn.execute(
+                "INSERT OR REPLACE INTO retired_resources VALUES (?, ?, 0)",
+                (self.resource_scope, resource),
+            )
+            for run_id, branch, worktree in self.conn.execute(
+                "SELECT run_id, branch, worktree FROM task_runs"
+            ).fetchall():
+                if self.owned_here(run_id) and resource in (
+                    "branch:" + branch,
+                    self.worktree_key(worktree),
+                ):
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO retired_resources VALUES (?, ?, 0)",
+                        (self.resource_scope, "run:" + run_id),
+                    )
+
+    def complete_retirement(self, resource: str) -> None:
+        self.conn.execute(
+            "UPDATE retired_resources SET complete = 1 WHERE scope = ? AND resource = ?",
+            (self.resource_scope, resource),
+        )
+
+    def pending_retired_paths(self) -> list[Path]:
+        """Include orphan paths whose deletion crashed after the directory disappeared."""
+        return [
+            Path(resource.removeprefix("path:"))
+            for (resource,) in self.conn.execute(
+                "SELECT resource FROM retired_resources WHERE scope = ? AND complete = 0",
+                (self.resource_scope,),
+            ).fetchall()
+            if resource.startswith("path:")
+        ]
+
+    def _check_resources(self, *keys: str, create: bool = False) -> None:
+        for key in keys:
+            retired = self.conn.execute(
+                "SELECT complete FROM retired_resources WHERE scope = ? AND resource = ?",
+                (self.resource_scope, key),
+            ).fetchone()
+            if retired and create and retired[0]:
+                self.conn.execute(
+                    "DELETE FROM retired_resources WHERE scope = ? AND resource = ?",
+                    (self.resource_scope, key),
+                )
+            elif retired:
+                raise TaskRunError("run_not_retryable", "run resources were retired by cleanup")
+
+    def recover_base(self) -> None:
+        from aifactory.providers.coordination import recover_base
+
+        recover_base(self)
+
+    def base_mutation(
+        self, root: Path, base: str, new: str
+    ) -> contextlib.AbstractContextManager[None]:
+        from aifactory.providers.coordination import mutate_base
+
+        return mutate_base(self, root, base, new)
 
     @contextlib.contextmanager
     def merge_lock(self, timeout: float = 600.0) -> Iterator[None]:
         """Hold ``<trace db>.merge.lock``: one auto-merge into base at a time, across processes."""
         lock = path_lock(self.db_path.with_name(self.db_path.name + ".merge.lock"))
-        with lock.hold(timeout):
+        with lock.hold(timeout, operation="merge"):
             yield
 
     def _has_table(self, name: str) -> bool:

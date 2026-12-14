@@ -14,6 +14,7 @@ from multi_repo_e2e import diagnostic_tripwire
 from playwright.sync_api import Route, expect, sync_playwright
 from test_f3_browser import _launch
 
+from aifactory.library import store
 from aifactory.library.install import init_repo
 from aifactory.library.store import init_library
 
@@ -21,6 +22,8 @@ pytestmark = [pytest.mark.browser, pytest.mark.xdist_group("e2e")]
 
 
 def test_factory_move_to_library_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Windows startup includes imports and local Git inspection before health is ready.
+    monkeypatch.setattr("f3_repo.HEALTH_TIMEOUT_S", 60.0)
     monkeypatch.delenv("GIRO_LIBRARY", raising=False)
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "commit.gpgsign")
@@ -29,7 +32,12 @@ def test_factory_move_to_library_browser(tmp_path: Path, monkeypatch: pytest.Mon
         monkeypatch.setenv(f"GIT_{role}_NAME", "Test")
         monkeypatch.setenv(f"GIT_{role}_EMAIL", "test@example.com")
     home = tmp_path / "home"
-    init_library("test", {"GIRO_HOME": str(home)})
+    # This scenario moves one workflow; full seeded-library loading has its own test.
+    seed = [i for i in store.packaged_seed() if i.type == "workflow" and i.name == "simple-sdlc"]
+    assert len(seed) == 1
+    with monkeypatch.context() as seed_patch:
+        seed_patch.setattr(store, "packaged_seed", lambda: seed)
+        init_library("test", {"GIRO_HOME": str(home)})
     lib = home / "library"
     library_head = git(lib, "rev-parse", "HEAD")
     # The repo's own copy of a library workflow, so the Library page lists it as an override.
@@ -56,8 +64,8 @@ def test_factory_move_to_library_browser(tmp_path: Path, monkeypatch: pytest.Mon
         with sync_playwright() as playwright:
             browser = _launch(playwright)
             context = browser.new_context(base_url=server.url, service_workers="block")
-            context.set_default_timeout(30_000)
-            expect.set_options(timeout=30_000)
+            context.set_default_timeout(60_000)
+            expect.set_options(timeout=60_000)
 
             def local_only(route: Route) -> None:
                 if not route.request.url.startswith(server.url + "/"):

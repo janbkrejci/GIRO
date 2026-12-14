@@ -333,7 +333,13 @@ def test_cleanup_queries_remote_once_without_blocking_claims(
             with store.serialized():
                 if claimed_during_query:
                     store.claim(
-                        replace(run.run, run_id="new-claim", state=RUNNING, pid=os.getpid())
+                        replace(
+                            run.run,
+                            run_id="new-claim",
+                            state=RUNNING,
+                            pid=os.getpid(),
+                            worktree=str(repo / ".factory/worktrees/new-claim"),
+                        )
                     )
         finally:
             store.close()

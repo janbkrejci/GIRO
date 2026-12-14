@@ -26,7 +26,7 @@ Agent (Claude Code, Codex, pi) dostane postupy v angličtině z `giro --skill`; 
 
 ## AI průvodce s Codexem
 
-Průvodce podporuje Codex CLI 0.167.2 s modelem z jeho vestavěného katalogu. Dostává pouze datovou bránu pro čtení, bez shellu a souborových nástrojů. Jiné verze CLI se pro průvodce odmítnou, dokud neprojdou ověřením izolace. Claude zůstává podporovaný; pi používá dostupný Claude.
+Průvodce podporuje nainstalovaný Codex CLI s modelem z jeho vestavěného katalogu. Dostává pouze datovou bránu pro čtení, bez shellu a souborových nástrojů. Před přihlášeným spuštěním automaticky ověří kompatibilitu pomocí lokálního falešného Responses serveru a skutečné MCP brány, bez přihlašovacích údajů a živého modelu. Úspěch ukládá do cache podle obsahu CLI, modelu, katalogu a pravidel; aktualizace vyvolá nové ověření. Neúspěšné ověření průvodce zastaví, nikdy nespustí neomezený režim. Jde o regresní ověření kompatibility, nikoli úplný důkaz interního registru nástrojů. Claude zůstává podporovaný; pi používá dostupný Claude.
 
 Codex průvodce má vlastní adresář `$GIRO_HOME/assistant/codex`, aby nenačítal osobní instrukce a skilly. Souborové přihlášení sdílí symlinkem na původní `auth.json`; tokeny se nekopírují. Na Windows je pro vytvoření symlinku potřeba Developer Mode. Alternativou je samostatné přihlášení: spusť `codex login` s proměnnou `CODEX_HOME` nastavenou jen pro tento příkaz na adresář průvodce. To potřebuje i uživatel systémové klíčenky. Do adresáře průvodce nepřidávej `AGENTS.md` ani `AGENTS.override.md`.
 

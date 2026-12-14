@@ -198,7 +198,8 @@ def test_commit_and_push(repo: Path, tmp_path: Path, capsys: Capsys) -> None:
     assert git(repo, "status", "--porcelain") == ""
     for path, content in files_of(data).items():
         assert (repo / path).read_text(encoding="utf-8") == content
-    assert not (repo / ".factory" / "trace.db").exists()
+    # Initial publication also coordinates with a concurrently starting first run.
+    assert (repo / ".factory" / "trace.db").exists()
 
     again = preview(capsys, repo)
     assert codes(again["blockers"]) == ["already_installed"]

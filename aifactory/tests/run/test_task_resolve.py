@@ -545,6 +545,7 @@ def test_resolve_preserves_remainder_after_partial_worktree_remove(
 def test_recovery_refuses_directories_outside_configured_worktrees(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from contextlib import nullcontext
     from unittest.mock import Mock
 
     from aifactory.providers import git as pgit
@@ -556,6 +557,8 @@ def test_recovery_refuses_directories_outside_configured_worktrees(
     ctx = Mock(main=repo)
     ctx.rc.config.settings.worktrees_dir = ".factory/worktrees"
     ctx.store.runs_on_branch.return_value = [Mock(worktree=str(outside))]
+    ctx.store.resources.side_effect = lambda *a, **k: nullcontext()
+    ctx.store.all_runs.return_value = []
     monkeypatch.setattr(pgit, "checked_out_in", lambda *_: None)
     with pytest.raises(ReviewError, match="unsafe incomplete worktree"):
         context._free_branch(ctx, Mock(branch=BRANCH2))

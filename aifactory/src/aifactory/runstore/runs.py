@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import secrets
+from contextlib import AbstractContextManager
+from dataclasses import replace
 from typing import Any
 
 from aifactory import failure, oscompat
@@ -33,6 +35,14 @@ class RunRepo(QueueRepo):
 
     def _row(self, values: tuple[Any, ...]) -> TaskRunRow:
         return TaskRunRow(**dict(zip(_COLUMNS, values, strict=True)))
+
+    def run_resources(
+        self, row: TaskRunRow, *, operation: str = "run"
+    ) -> AbstractContextManager[None]:
+        keys = ["branch:" + row.branch, self.worktree_key(row.worktree), "task:" + row.task_id]
+        if row.stacked_on:
+            keys.append("branch:" + row.stacked_on)
+        return self.resources(*keys, operation=operation)
 
     def _select(self, where: str, args: tuple[Any, ...]) -> list[TaskRunRow]:
         sql = (
@@ -68,9 +78,14 @@ class RunRepo(QueueRepo):
                     ),
                 )
 
-    def claim(self, row: TaskRunRow) -> None:
+    def claim(self, row: TaskRunRow, *, create_resources: bool = False) -> None:
         """Insert a `running` row unless the task is running already, atomically."""
-        with self.serialized(), self._txn():
+        with self.run_resources(row, operation="claim"), self.admission_transaction():
+            self._check_resources(
+                "branch:" + row.branch, *self.path_resources(row.worktree), create=create_resources
+            )
+            if row.stacked_on:
+                self._check_resources("branch:" + row.stacked_on)
             self._reap(row.task_id)
             busy = self._select("state = ? AND task_id = ?", (RUNNING, row.task_id))
             if busy:
@@ -100,7 +115,28 @@ class RunRepo(QueueRepo):
         another harness: the new roster override) replaces the run's note.
         ``stacked_on`` records a newly available dependency PR used by the retry.
         """
-        with self.serialized(), self._txn():
+        original = self.get(run_id)
+        if original is None:
+            raise TaskRunError("unknown_run", f"no run {run_id}")
+        # Lock both upstreams in one sorted acquisition if the retry changes its stack.
+        keys = ["branch:" + original.stacked_on] if original.stacked_on else []
+        candidate = replace(original, stacked_on=stacked_on or original.stacked_on)
+        keys += [
+            "branch:" + candidate.branch,
+            self.worktree_key(candidate.worktree),
+            "task:" + candidate.task_id,
+        ]
+        if candidate.stacked_on:
+            keys.append("branch:" + candidate.stacked_on)
+        with self.resources(*keys, operation="reclaim"), self.admission_transaction():
+            self._check_resources(
+                "run:" + run_id,
+                "branch:" + original.branch,
+                *self.path_resources(original.worktree),
+            )
+            for upstream in (original.stacked_on, candidate.stacked_on):
+                if upstream:
+                    self._check_resources("branch:" + upstream)
             row = self.get(run_id)
             if row is None:
                 raise TaskRunError("unknown_run", f"no run {run_id}")
@@ -178,7 +214,7 @@ class RunRepo(QueueRepo):
     def live_runs_locked(self) -> list[TaskRunRow]:
         """`running` rows whose process is alive (dead ones become `aborted`).
 
-        The caller holds ``serialized()``, so no run can start before it lets go.
+        Compatibility name for a transactional snapshot, not an admission gate.
         """
         with self._txn():
             self._reap()
@@ -186,8 +222,7 @@ class RunRepo(QueueRepo):
             return self._select("state = ?", (RUNNING,))
 
     def live_runs(self) -> list[TaskRunRow]:
-        with self.serialized():
-            return self.live_runs_locked()
+        return self.live_runs_locked()
 
     def running(self, task_id: str) -> TaskRunRow | None:
         with self._txn():
@@ -481,7 +516,7 @@ class RunRepo(QueueRepo):
             row = self.get(run_id)
             if row is None:
                 return False
-            if not row.archived:
+            if not row.archived or row.state == RUNNING:
                 raise TaskRunError("run_not_archived", f"run {run_id} is not archived")
             self._purge([run_id])
             return True

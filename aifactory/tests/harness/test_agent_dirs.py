@@ -127,7 +127,7 @@ def test_remove_worktree_cleans_transcripts_only_after_success(tmp_path: Path) -
     assert not git.remove_worktree(repo, cwd)
 
 
-def test_worktree_clean_sweeps_historical_projects(
+def test_worktree_clean_preserves_uncoordinated_historical_projects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from unittest.mock import MagicMock
@@ -146,7 +146,8 @@ def test_worktree_clean_sweeps_historical_projects(
     kept = [project(existing), project(active / "subdir")]
     orphan = project(tmp_path / "worktrees/gone")
     assert cleanup.clean(ctx).warnings == []
-    assert not orphan.exists()
+    # Lossy agent project names cannot safely participate in worktree resource locks.
+    assert orphan.exists()
     assert all(path.exists() for path in kept)
 
 

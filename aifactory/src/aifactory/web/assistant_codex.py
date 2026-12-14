@@ -1,17 +1,17 @@
 """Guide-only Codex launch policy, separate from the factory task launch.
 
-Audited against codex-cli 0.167.2. Configuration flags alone are insufficient:
+Automatically audited against the installed CLI. Configuration flags alone are insufficient:
 the model catalog can register apply_patch, code-mode and model-specific tools.
 We use an offline copy of the bundled catalog with those capabilities removed,
 disable ambient integrations, and expose just the gate through stdio MCP.
-Unknown CLI versions and unknown models fail closed. No operator config is edited.
+Failed compatibility probes and unknown models fail closed. No operator config is edited.
 """
 
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +20,6 @@ from aifactory.engine.utils import operator_env
 from aifactory.environment import value as env_value
 from aifactory.harness import codex
 
-SUPPORTED_VERSION = "codex-cli 0.167.2"
 DISABLED_FEATURES = (
     "shell_tool",
     "shell_snapshot",
@@ -42,31 +41,21 @@ DISABLED_FEATURES = (
 
 
 def _inspect(args: list[str], cwd: str) -> str:
-    # debug models has no --ignore-user-config switch. Inspect the bundled
-    # catalog in a separate, unauthenticated home as well, so a user's custom
-    # model_catalog_json cannot supply model instructions or extra capabilities.
-    inspection_home = Path(cwd).parent / "codex-inspect"
-    inspection_home.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        codex.launch_command([codex.CODEX_PATH, *args]),
-        cwd=cwd,
-        env={**operator_env(), "CODEX_HOME": str(inspection_home.resolve())},
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-        check=True,
-    )
-    return result.stdout
+    from aifactory.web.assistant_codex_probe import command, native_executable, probe_environment
+
+    with tempfile.TemporaryDirectory(prefix="giro-codex-inspect-") as temporary:
+        root = Path(temporary)
+        return command([native_executable(), *args], root, probe_environment(root))
 
 
 def restricted_catalog(catalog: dict[str, Any], model: str) -> dict[str, Any]:
-    """Keep model behavior/limits, remove every model-owned execution capability."""
+    """Keep model behavior/limits, remove known model-owned execution capabilities."""
     models = catalog.get("models")
     if not isinstance(models, list):
         raise ValueError("Codex returned an invalid bundled model catalog")
-    selected = next((entry for entry in models if entry.get("slug") == model), None)
+    selected = next(
+        (entry for entry in models if isinstance(entry, dict) and entry.get("slug") == model), None
+    )
     if selected is None:
         raise ValueError(f"model {model!r} is not in Codex's bundled catalog")
     return {
@@ -131,19 +120,19 @@ def isolated_home(home: Path) -> Path:
 
 def launch_args(request: AgentRequest, home: Path, repo_id: str | None) -> list[str]:
     """Build per-invocation restrictions for both new and resumed conversations."""
-    version = _inspect(["--version"], request.cwd).strip()
-    if version != SUPPORTED_VERSION:
-        raise ValueError(
-            f"the Codex guide requires {SUPPORTED_VERSION}; found {version!r}. "
-            "Other versions have not been verified for guide isolation. "
-            "Factory task execution is unaffected."
-        )
     _, model = codex.resolve_model(request.model)
     # No network or account access: inspect only the catalog shipped in this binary.
     catalog = json.loads(_inspect(["debug", "models", "--bundled"], request.cwd))
     path = Path(request.session_dir) / "guide-models.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(restricted_catalog(catalog, model)), encoding="utf-8")
+    return policy_args(path, home, repo_id)
+
+
+def policy_args(
+    path: Path, home: Path, repo_id: str | None, *, run_id: str | None = None
+) -> list[str]:
+    """The same restrictions for production, compatibility probes and cache identity."""
     server_args = ["-X", "utf8", "-m", "aifactory.web.assistant_mcp", "--home", str(home)]
     if repo_id is not None:
         server_args += ["--repo", repo_id]
@@ -155,6 +144,10 @@ def launch_args(request: AgentRequest, home: Path, repo_id: str | None) -> list[
         "tools.update_plan.enabled": False,
         "tools.experimental_request_user_input.enabled": False,
         "web_search": "disabled",
+        "analytics.enabled": False,
+        "otel.exporter": "none",
+        "otel.metrics_exporter": "none",
+        "otel.trace_exporter": "none",
         # Replace the whole table rather than merging another server into ambient config.
         "mcp_servers": {
             "giro_guide": {
@@ -165,7 +158,7 @@ def launch_args(request: AgentRequest, home: Path, repo_id: str | None) -> list[
                 "env": {
                     "GIRO_HOME": str(home),
                     "GIRO_GUIDE_REPO": repo_id or "",
-                    "GIRO_RUN_ID": env_value("RUN_ID", operator_env()) or "guide",
+                    "GIRO_RUN_ID": run_id or env_value("RUN_ID", operator_env()) or "guide",
                 },
             }
         },
@@ -181,7 +174,14 @@ def run(request: AgentRequest, *, home: Path, repo_id: str | None, **callbacks: 
     """Use the ordinary adapter's sessions, streaming and usage with guide restrictions."""
     if request.allowed_commands != ["./guide", "./guide *"]:
         raise ValueError("the Codex guide requires the guide command allowlist")
-    args = launch_args(request, home, repo_id)
+    from aifactory.web.assistant_codex_probe import CompatibilityError, check_current, verify
+
+    try:
+        args = launch_args(request, home, repo_id)
+        catalog = json.loads((Path(request.session_dir) / "guide-models.json").read_text())
+        verified = verify(request, home, catalog)
+    except (OSError, ValueError) as exc:
+        raise CompatibilityError(f"Codex guide compatibility verification failed: {exc}") from exc
     # The system template still describes the Claude shell transport; tell Codex
     # how to use the same gate without ever enabling a shell.
     request = request.model_copy(
@@ -191,9 +191,11 @@ def run(request: AgentRequest, *, home: Path, repo_id: str | None, **callbacks: 
             "Pass its arguments in argv without ./guide. No shell or file tools are available."
         }
     )
+    login_home = isolated_home(home)
+    check_current(verified)
     return codex.run(
         request,
         extra_args=args,
-        env_overrides={"CODEX_HOME": str(isolated_home(home))},
+        env_overrides={"CODEX_HOME": str(login_home)},
         **callbacks,
     )

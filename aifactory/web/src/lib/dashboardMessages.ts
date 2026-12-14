@@ -98,6 +98,8 @@ export function dashboardError(error: unknown): string {
     case 'unknown_repo': return t('dashboard.error.unknown_repo')
     case 'no_ready_tasks': return t('dashboard.error.no_ready_tasks')
     case 'trace_db_locked': return t('dashboard.error.trace_db_locked')
+    case 'base_mutation_pending': return t('dashboard.error.base_mutation_pending')
+    case 'base_recovery_required': return t('dashboard.error.base_recovery_required')
     case 'remote_run': return t('dashboard.error.remote_run')
     case 'task_busy': return t('dashboard.error.task_busy')
     case 'repo_settings_invalid': return t('dashboard.error.repo_settings_invalid')

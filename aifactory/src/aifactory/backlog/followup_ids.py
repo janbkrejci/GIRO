@@ -3,8 +3,8 @@
 Two runs may add follow-up tasks with the same new ID on different branches.
 ``reconcile_ids`` renumbers the colliding follow-ups a branch added, merges the current
 target and validates the result; ``advance_pr`` moves the repaired PR branch.
-``publication_lock`` serializes publications that may reconcile IDs: it is the trace
-DB's cross-process lock, or a lock in the git common directory before a trace DB exists.
+``publication_lock`` serializes publications independently of trace writes and claims.
+Its identity in the git common directory is stable before and after the first run.
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ from aifactory.backlog import Task, check_backlog, is_human, iter_tasks
 from aifactory.backlog.edit.common import _next_id
 from aifactory.backlog.roots import owning_root
 from aifactory.backlog.snapshot import read_snapshot
-from aifactory.config import ProjectSettings, load_local
-from aifactory.locks import path_lock
+from aifactory.config import ProjectSettings
+from aifactory.locks import path_lock, timed
 from aifactory.providers import ProviderError, git
 
 
@@ -34,14 +34,12 @@ def _norm(text: str) -> str:
 
 @contextlib.contextmanager
 def publication_lock(root: Path) -> Iterator[None]:
-    """Use the run store's reentrant cross-process lock, also before a store exists."""
-    db = load_local(root).trace_db_path(root)
-    if db.exists():
-        lock = db.with_name(db.name + ".lock")
-    else:
-        common = Path(git.git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-        lock = common / "factory-followups.lock"
-    with path_lock(lock).hold(600):
+    """Publication only: never acquired by claims, cleanup or trace writes."""
+    common = Path(git.git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    with (
+        path_lock(common / "factory-followups.lock").hold(600, operation="publication"),
+        timed("publication"),
+    ):
         yield
 
 

@@ -57,10 +57,17 @@ export interface AssistantMessage {
   screen?: ScreenContext
   at?: string
   error?: string
+  error_code?: string
   usage?: { tokens: number; cost_usd: number }
   actions?: ProposedAction[]
   action_id?: string
   status?: ActionStatus
+}
+
+/** Backend diagnostics stay in the response; the panel renders a stable translated message. */
+export function answerErrorText(message: AssistantMessage): string | null {
+  if (message.error_code === 'codex_compatibility_failed') return t('helpers.codexCompatibilityFailed')
+  return message.error || message.error_code ? t('helpers.guideAnswerFailed') : null
 }
 
 export interface ThreadSummary {

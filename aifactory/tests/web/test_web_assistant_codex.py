@@ -18,6 +18,7 @@ from aifactory.engine.data_types import AgentRequest, AgentResult
 from aifactory.harness import codex
 from aifactory.home import giro_home
 from aifactory.web import assistant_codex as guide
+from aifactory.web import assistant_codex_probe as probe
 from aifactory.web import assistant_gate as gate
 from aifactory.web import assistant_mcp as mcp
 
@@ -25,6 +26,8 @@ from aifactory.web import assistant_mcp as mcp
 @pytest.fixture(autouse=True)
 def isolated_operator_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "operator-codex"))
+    monkeypatch.setattr(probe, "verify", lambda *args: None)
+    monkeypatch.setattr(probe, "check_current", lambda *args: None)
 
 
 def request_at(tmp_path: Path) -> AgentRequest:
@@ -43,7 +46,7 @@ def request_at(tmp_path: Path) -> AgentRequest:
     )
 
 
-def fake_inspect(monkeypatch: pytest.MonkeyPatch, version: str = guide.SUPPORTED_VERSION) -> None:
+def fake_inspect(monkeypatch: pytest.MonkeyPatch, version: str = "codex-cli future") -> None:
     def inspect(args: list[str], cwd: str) -> str:
         if args == ["--version"]:
             return version
@@ -132,13 +135,17 @@ def test_run_keeps_request_and_callbacks_and_does_not_modify_task_defaults(
     assert seen[0].session_id == original.session_id
 
 
-@pytest.mark.parametrize("failure", ["version", "model", "default_allowlist", "timeout"])
+@pytest.mark.parametrize("failure", ["verification", "model", "default_allowlist", "timeout"])
 def test_isolation_failure_never_starts_the_agent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    fake_inspect(
-        monkeypatch, "codex-cli 0.168.0" if failure == "version" else guide.SUPPORTED_VERSION
-    )
+    fake_inspect(monkeypatch)
+    if failure == "verification":
+
+        def fail(*args: Any) -> None:
+            raise probe.CompatibilityError("unknown tool")
+
+        monkeypatch.setattr(probe, "verify", fail)
     request = request_at(tmp_path)
     if failure == "model":
         request.model = "unlisted-model"
@@ -155,11 +162,12 @@ def test_isolation_failure_never_starts_the_agent(
         pytest.fail("a failed isolation check must not start the agent")
 
     monkeypatch.setattr(codex, "run", forbidden)
+    monkeypatch.setattr(guide, "isolated_home", forbidden)
     with pytest.raises((ValueError, subprocess.TimeoutExpired)):
         guide.run(request, home=tmp_path, repo_id=None)
 
 
-@pytest.mark.parametrize("catalog", [{}, {"models": []}, {"models": "bad"}])
+@pytest.mark.parametrize("catalog", [{}, {"models": []}, {"models": "bad"}, {"models": [None]}])
 def test_missing_catalog_never_uses_default_model_tools(catalog: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
         guide.restricted_catalog(catalog, "gpt-5.5")

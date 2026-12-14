@@ -71,11 +71,11 @@ process waits before its next phase). The state stays ``running`` meanwhile, so 
 run keeps its task lock, its place among the parallel runs and its chain waiting.
 ``request_pause``, ``request_resume``, ``enter_pause`` and ``pause_of`` manage it;
 ``finish``, ``mark_stopped`` and the reaping of a dead run clear it.
-``serialized`` is a lock file next to the trace DB (``trace.db.lock``, ``flock``)
-held around the few steps that touch the shared ``.git`` of the main checkout;
-``claim`` takes it too, so no run starts inside such a block. It is not the DB
-write lock: no write transaction is open while git (or anything slow) runs, so
-other runs and the dashboard can write meanwhile.
+Run admission uses resource locks and short SQLite transactions. Cleanup locks only
+its branch/worktree, while publication has an independent Git-common-directory lock.
+Local base changes reserve admission durably without keeping a write transaction open;
+interrupted changes are reconciled before the reservation is cleared. ``serialized``
+remains only as a compatibility mutex and is not acquired by claims.
 
 Every connection waits up to ``BUSY_TIMEOUT`` seconds for a busy DB (SQLite's
 busy handler retries until then) instead of failing at once; when the wait runs

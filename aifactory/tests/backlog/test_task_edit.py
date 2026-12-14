@@ -293,7 +293,7 @@ def test_stale_edit_revision_preserves_file(tmp_path: Path) -> None:
     from aifactory.backlog.edit import task_revision
 
     root = sample_repo(tmp_path)
-    revision = task_revision((root / T02).read_text())
+    revision = task_revision((root / T02).read_text(encoding="utf-8"))
     edit_task(root, "M01-S01-T02", title="New title", expected_revision=revision)
     before = (root / T02).read_bytes()
     with pytest.raises(TaskEditError, match="Task se mezitím") as error:

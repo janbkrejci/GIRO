@@ -42,6 +42,22 @@ function actions(wrapper: VueWrapper): string[] {
 }
 
 describe('FailureCard', () => {
+  it.each(['base_mutation_pending', 'base_recovery_required'])(
+    'translates base coordination failure %s while displayed', async (code) => {
+      const wrapper = card({ failure_kind: 'initialization_failed', error: 'raw server text', failure_detail: { code } })
+      const sentence = () => wrapper.get('[data-test="failure-sentence"]').text()
+      const czech = sentence()
+      expect(czech).toContain('základní větve')
+      expect(czech).not.toContain('raw server text')
+      setLocale('en')
+      await flushPromises()
+      expect(sentence()).toContain('base branch')
+      expect(sentence()).not.toContain(code)
+      setLocale('cs')
+      await flushPromises()
+      expect(sentence()).toBe(czech)
+    },
+  )
   it('translates initialization failure while the card is displayed', async () => {
     const wrapper = card({ failure_kind: 'initialization_failed', error: 'raw server text', failure_detail: { code: 'trace_db_locked', can_recreate_branch: true } })
     expect(wrapper.get('[data-test="failure-kind"]').text()).toBe('Inicializace běhu selhala')

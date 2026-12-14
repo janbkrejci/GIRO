@@ -369,6 +369,13 @@ class _Prepared:
 
 
 def _prepare_approve(ctx: RunContext, task_id: str) -> _Prepared:
+    row = ctx.store.latest_pr(task_id)
+    keys = ["branch:" + row.branch] if row is not None else []
+    with publication_lock(ctx.main), ctx.store.resources(*keys, operation="approve_prepare"):
+        return _prepare_approve_locked(ctx, task_id)
+
+
+def _prepare_approve_locked(ctx: RunContext, task_id: str) -> _Prepared:
     """Check the PR, commit ``status: done`` on its branch and push; safe to call again."""
     row, status = _checked_pr(ctx, task_id)
     settings = ctx.rc.config.settings
@@ -404,7 +411,12 @@ def _prepare_approve(ctx: RunContext, task_id: str) -> _Prepared:
 
 def _finish_approve(ctx: RunContext, prepared: _Prepared, merged_by: str) -> ApproveResult:
 
-    with publication_lock(ctx.main):
+    with (
+        publication_lock(ctx.main),
+        ctx.store.resources("branch:" + prepared.row.branch, operation="approve_merge"),
+    ):
+        if ctx.store.running(prepared.row.task_id) is not None:
+            raise ReviewError("already_running", "the task started while approval was waiting")
         if _refresh_follow_up_ids(ctx, prepared.row, prepared.worktree):
             raise ReviewError(
                 "follow_up_head_changed",

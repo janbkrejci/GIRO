@@ -15,6 +15,7 @@ from pathlib import Path
 
 from aifactory.backlog import Task, load_backlog
 from aifactory.config import RunConfig
+from aifactory.locks import timed
 from aifactory.providers import CLOSED, MERGED, OPEN, GitProvider, ProviderError, PrStatus
 from aifactory.providers import git as pgit
 from aifactory.run.stack import stacked_on
@@ -82,20 +83,12 @@ def clean(ctx: RunContext, *, protected: frozenset[str] = frozenset()) -> CleanR
         def remote_exists(branch: str) -> bool | None:
             return None if branches is None else branch in branches
 
-        with ctx.store.serialized():
+        with timed("cleanup"):
             result = _clean_locked(ctx, protected, remote_exists)
-            result.warnings[:0] = warnings
-            from aifactory.harness.agent_dirs import sweep_orphans
-
-            sweep_orphans(
-                [ctx.main / ctx.rc.config.settings.worktrees_dir],
-                [
-                    r.worktree
-                    for r in ctx.store.all_runs()
-                    if r.state == RUNNING or r.branch in protected
-                ],
-            )
-            return result
+        result.warnings[:0] = warnings
+        # Per-worktree removal cleans its agent dirs. A lossy-name global sweep
+        # cannot safely race a newly claimed worktree, so it is intentionally omitted.
+        return result
     except Exception as exc:
         return CleanResult(warnings=[f"cleanup failed: {exc}"])
 
@@ -132,45 +125,56 @@ def _clean_locked(
         and task.status == "todo"
     )
     for r in runs:
-        path = Path(r.worktree)
-        if path.resolve() in active or not path.exists():
+        if not ctx.store.owned_here(r.run_id):
             continue
-        pr = ctx.store.pr_for_branch(r.branch)
-        if r.task_id in terminal:
-            reason = terminal[r.task_id]
-        elif pr is not None and pr.state in (MERGED, CLOSED):
-            reason = pr.state
-        elif pr is None and newest.get(r.task_id) != r.run_id:
-            reason = "abandoned"
-        else:
-            continue  # the open PR's worktree, or the task's last run without a PR
-        try:
-            if r.task_id not in terminal and pgit.git(path, "status", "--porcelain").strip():
-                result.warnings.append(f"worktree {path} has uncommitted changes; kept")
+        with ctx.store.run_resources(r, operation="cleanup"):
+            # Claims use the same path/branch lock. Re-read after acquisition: a
+            # snapshot taken before waiting is not evidence that deletion is safe.
+            if _protected_path(ctx, Path(r.worktree), protected):
                 continue
-            registered = _registered_worktrees(ctx)
-            if path.resolve() in registered:
-                pgit.remove_worktree(ctx.main, path)
+            path = Path(r.worktree)
+            if path.resolve() in active or not path.exists():
+                continue
+            pr = ctx.store.pr_for_branch(r.branch)
+            if r.task_id in terminal:
+                reason = terminal[r.task_id]
+            elif pr is not None and pr.state in (MERGED, CLOSED):
+                reason = pr.state
+            elif pr is None and newest.get(r.task_id) != r.run_id:
+                reason = "abandoned"
             else:
-                root = cleanup_root(ctx)
-                if path.is_symlink() or path.resolve().parent != root:
-                    raise RuntimeError("unregistered worktree is outside the worktrees directory")
-                from aifactory.worktree_processes import stop_directory_processes
+                continue  # the open PR's worktree, or the task's last run without a PR
+            try:
+                if r.task_id not in terminal and pgit.git(path, "status", "--porcelain").strip():
+                    result.warnings.append(f"worktree {path} has uncommitted changes; kept")
+                    continue
+                ctx.store.retire_resource(ctx.store.worktree_key(path))
+                registered = _registered_worktrees(ctx)
+                if path.resolve() in registered:
+                    pgit.remove_worktree(ctx.main, path)
+                else:
+                    root = cleanup_root(ctx)
+                    if path.is_symlink() or path.resolve().parent != root:
+                        raise RuntimeError(
+                            "unregistered worktree is outside the worktrees directory"
+                        )
+                    from aifactory.worktree_processes import stop_directory_processes
 
-                stop_directory_processes(path)
-                shutil.rmtree(path)
-        except (ProviderError, RuntimeError, OSError) as exc:
-            result.warnings.append(f"worktree {path} not removed: {exc}")
-            continue
-        result.removed.append(
-            {
-                "run_id": r.run_id,
-                "task_id": r.task_id,
-                "branch": r.branch,
-                "worktree": str(path),
-                "reason": reason,
-            }
-        )
+                    stop_directory_processes(path)
+                    shutil.rmtree(path)
+            except (ProviderError, RuntimeError, OSError) as exc:
+                result.warnings.append(f"worktree {path} not removed: {exc}")
+                continue
+            ctx.store.complete_retirement(ctx.store.worktree_key(path))
+            result.removed.append(
+                {
+                    "run_id": r.run_id,
+                    "task_id": r.task_id,
+                    "branch": r.branch,
+                    "worktree": str(path),
+                    "reason": reason,
+                }
+            )
     branches = {pr.branch: pr.state for pr in ctx.store.done_prs()}
     branches.update({r.branch: "cancelled" for r in runs if terminal.get(r.task_id) == "cancelled"})
     for branch, reason in branches.items():
@@ -185,7 +189,39 @@ def _clean_locked(
         )
         result.branch_reasons.update({b: reason for b in result.deleted_branches[before:]})
     _clean_orphans(ctx, active, runs, result)
+    _reconcile_missing_retirements(ctx, result)
     return result
+
+
+def _reconcile_missing_retirements(ctx: RunContext, result: CleanResult) -> None:
+    """Finish interrupted deletions; never resurrect the retired run IDs."""
+    for path in ctx.store.pending_retired_paths():
+        try:
+            with ctx.store.resources(ctx.store.worktree_key(path), operation="cleanup_recovery"):
+                # lstat also detects dangling links, and does not hide permission errors.
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    continue
+                if any(
+                    path == registered or path in registered.parents
+                    for registered in _registered_worktrees(ctx)
+                ):
+                    continue
+                if any(
+                    r.state == RUNNING
+                    and (
+                        path == Path(r.worktree).resolve()
+                        or path in Path(r.worktree).resolve().parents
+                    )
+                    for r in ctx.store.all_runs()
+                ):
+                    continue
+                ctx.store.complete_retirement(ctx.store.worktree_key(path))
+        except (ProviderError, RuntimeError, OSError) as exc:
+            result.warnings.append(f"worktree {path} retirement not reconciled: {exc}")
 
 
 def _clean_orphans(
@@ -211,17 +247,29 @@ def _clean_orphans(
                 try:
                     from aifactory.worktree_processes import stop_directory_processes
 
-                    stop_directory_processes(path)
-                    shutil.rmtree(path)
-                    result.removed.append(
-                        {
-                            "worktree": str(path),
-                            "reason": "orphan",
-                            "task_id": "",
-                            "run_id": "",
-                            "branch": "",
-                        }
-                    )
+                    with ctx.store.resources(
+                        ctx.store.worktree_key(path), operation="orphan_cleanup"
+                    ):
+                        fresh = {Path(r.worktree).resolve() for r in ctx.store.all_runs()}
+                        if any(
+                            resolved == p or resolved in p.parents
+                            for p in fresh | _registered_worktrees(ctx)
+                        ):
+                            continue
+                        if not ctx.store.reserve_orphan(path):
+                            continue
+                        stop_directory_processes(path)
+                        shutil.rmtree(path)
+                        ctx.store.complete_retirement(ctx.store.worktree_key(path))
+                        result.removed.append(
+                            {
+                                "worktree": str(path),
+                                "reason": "orphan",
+                                "task_id": "",
+                                "run_id": "",
+                                "branch": "",
+                            }
+                        )
                 except OSError as exc:
                     result.warnings.append(f"orphan {path} not removed: {exc}")
     except Exception as exc:
@@ -248,7 +296,7 @@ def cleanup_root(ctx: RunContext) -> Path:
     return root
 
 
-def delete_unused_branch(
+def _delete_unused_branch(
     ctx: RunContext,
     branch: str,
     deleted: list[str],
@@ -280,11 +328,15 @@ def delete_unused_branch(
                     return
         if any(r.state == RUNNING for r in ctx.store.runs_on_branch(branch)):
             return
+        if any(r.state == RUNNING and r.stacked_on == branch for r in ctx.store.all_runs()):
+            return
         if pgit.checked_out_in(ctx.main, branch) is not None:
             return
     except (ProviderError, RuntimeError, OSError) as exc:
         warnings.append(f"branch {branch} not deleted: {exc}")
         return
+    before_warnings = len(warnings)
+    ctx.store.retire_resource("branch:" + branch)
     # Try each independently so a failed remote deletion remains retryable by task clean.
     try:
         if pgit.rev_parse(ctx.main, f"refs/heads/{branch}") is not None:
@@ -307,3 +359,43 @@ def delete_unused_branch(
                 deleted.append(f"{remote}/{branch}")
     except (ProviderError, RuntimeError, OSError) as exc:
         warnings.append(f"remote branch {remote}/{branch} not deleted: {exc}")
+
+    if len(warnings) == before_warnings:
+        ctx.store.complete_retirement("branch:" + branch)
+
+
+def delete_unused_branch(
+    ctx: RunContext,
+    branch: str,
+    deleted: list[str],
+    warnings: list[str],
+    *,
+    remote_exists: Callable[[str], bool | None] | None = None,
+) -> None:
+    with ctx.store.resources("branch:" + branch, operation="branch_cleanup"):
+        _delete_unused_branch(ctx, branch, deleted, warnings, remote_exists=remote_exists)
+
+
+def _protected_path(ctx: RunContext, path: Path, protected: frozenset[str]) -> bool:
+    backlog = load_backlog(ctx.main, ctx.rc.config.settings, create_missing=False)
+    runs = ctx.store.all_runs()
+    newest: dict[str, str] = {}
+    for row in runs:
+        newest.setdefault(row.task_id, row.run_id)
+    for row in runs:
+        if Path(row.worktree).resolve() != path.resolve():
+            continue
+        if row.state == RUNNING or row.branch in protected:
+            return True
+        pr = ctx.store.pr_for_branch(row.branch)
+        if pr is not None and pr.state == OPEN:
+            return True
+        task = backlog.by_id.get(row.task_id)
+        if (
+            newest[row.task_id] == row.run_id
+            and row.state in ("failed", "stopped", "aborted")
+            and isinstance(task, Task)
+            and task.status == "todo"
+        ):
+            return True
+    return False

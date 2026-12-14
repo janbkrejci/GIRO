@@ -921,6 +921,7 @@ class AssistantManager:
             reply.update(self._turn(thread, text, screen, results))
         except AssistantError as exc:
             reply["error"] = exc.message
+            reply["error_code"] = exc.code
         except Exception as exc:  # noqa: BLE001 - every failure is the answer's error
             reply["error"] = f"{type(exc).__name__}: {str(exc)[:800]}"
         reply["at"] = _now()
@@ -1012,7 +1013,14 @@ class AssistantManager:
                                 agent_request, home=self.home, repo_id=thread.repo_id, **calls
                             )
                         except ValueError as exc:
-                            raise AssistantError("harness_unavailable", str(exc), 409) from exc
+                            from aifactory.web.assistant_codex_probe import CompatibilityError
+
+                            code = (
+                                "codex_compatibility_failed"
+                                if isinstance(exc, CompatibilityError)
+                                else "harness_unavailable"
+                            )
+                            raise AssistantError(code, str(exc), 409) from exc
                     return harness.run(agent_request, **calls)
 
                 try:
